@@ -36,6 +36,9 @@ PLANNER = """Locate the object in description. The original description override
 allowed_target_ids is the eligible pool. Object IDs identify physical instances.
 Classifier category hypotheses are alternatives, not simultaneous true names.
 Ranks and gaps are uncalibrated priors; confirm alternatives visually.
+Read original score meanings from category_source and category_score_type;
+do not recalibrate or compare scores across frontends as physical truth.
+proposal_detection_score is a separate detection score, not a category score.
 
 Choose one action per turn:
 There is no fixed action order. Never repeat an acquired observation; a rejected
@@ -62,7 +65,6 @@ explain observed distinguishing evidence, and name actual reference IDs.
 Initial views and scene inspections are arbitrary cameras, not speaker left/right.
 Basic coordinates are meters. Smaller bottom_z is lower; never reverse numeric
 order to fit a guess. A bed's box does not identify its head or foot.
-Measurement tables use columns and rows: each row follows the column order.
 Bind references and qualifiers before comparing targets. All clauses must hold
 for the SAME assignment: an object on a desk must use that support desk later.
 Unknown appearance does not rule out a rival. Request missing discriminating

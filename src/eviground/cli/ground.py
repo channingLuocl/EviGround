@@ -99,6 +99,7 @@ def run_case(row, scene_root, output, top_k, review_limit):
         from eviground.grounding.recovery import actual_attempts
         from eviground.grounding.settings import settings as policy_settings
         from eviground.evaluation.reporting import trajectory_metrics
+        from eviground.grounding.fallback import failure_outcome
 
         result = {
             **row,
@@ -113,6 +114,11 @@ def run_case(row, scene_root, output, top_k, review_limit):
             "predicted_id": None,
             "correct": False,
             "iou_3d": 0.0,
+            **failure_outcome(run.get('error_stage'), run.get('active_trace')),
+            "fallback_used": False,
+            "fallback_correct": None,
+            "correct_with_fallback": False,
+            "iou_3d_with_fallback": 0.0,
             "error": _redact(str(exc)),
             "log": str(log),
         }

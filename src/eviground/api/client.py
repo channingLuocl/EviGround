@@ -528,7 +528,7 @@ def _schema_messages(
     return [*messages, {"role": "user", "content": instruction}]
 
 
-def _chat_schema_retry(messages: list[dict[str, Any]], **kwargs: Any) -> dict[str, Any]:
+def _chat_schema_retry(messages: list[dict[str, Any]], *, allow_schema_retry=True, **kwargs: Any) -> dict[str, Any]:
     """Retry an invalid structured answer once, with validation feedback."""
     schema = kwargs.get("response_schema")
     request_messages = (
@@ -536,7 +536,7 @@ def _chat_schema_retry(messages: list[dict[str, Any]], **kwargs: Any) -> dict[st
     )
     attempts = []
     started = time.perf_counter()
-    for attempt in range(2):
+    for attempt in range(2 if allow_schema_retry else 1):
         local_attempt_id = uuid.uuid4().hex
         attempt_start = time.perf_counter()
         try:
@@ -577,6 +577,7 @@ def _chat_schema_retry(messages: list[dict[str, Any]], **kwargs: Any) -> dict[st
             diagnostic.update(api_attempts=attempts, extra_attempts=len(attempts) - 1)
             if (
                 schema is None
+                or not allow_schema_retry
                 or diagnostic.get("failure_kind") != "response_schema"
                 or attempt == 1
                 or (diagnostic.get("stage") == "response_schema_complete")
@@ -836,6 +837,7 @@ def chat(
         retryable,
         persist_api_recovery,
     )
+    from eviground.grounding.settings import paper_ablation_enabled
 
     budget = sample_recovery.get()
     if budget is None:
@@ -884,6 +886,8 @@ def chat(
         persist_api_recovery(budget)
     attempts = []
     started = time.perf_counter()
+    counted_action = (response_schema is not None and response_schema.get("name") == "react_action"
+                      and paper_ablation_enabled())
     while True:
         try:
             data = _chat_schema_retry(
@@ -893,6 +897,7 @@ def chat(
                 timeout=timeout,
                 json_mode=json_mode,
                 response_schema=response_schema,
+                allow_schema_retry=not counted_action,
             )
             attempts.extend(data["_request"]["api_attempts"])
             data["_request"].update(
@@ -907,7 +912,7 @@ def chat(
         except APIError as exc:
             diagnostic = exc.diagnostic
             attempts.extend(diagnostic.pop("api_attempts"))
-            if not budget["used"] and retryable(diagnostic):
+            if not counted_action and not budget["used"] and retryable(diagnostic):
                 budget["used"] = True
                 budget["attempts"].append(
                     {

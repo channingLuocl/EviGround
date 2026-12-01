@@ -6,13 +6,16 @@ from eviground.rendering.renderer import render
 from eviground.categories.retrieval import match_retrieval_categories
 
 
-def scene_views(parsed, objects, candidates, xyz, rgb, ids, out):
+def scene_views(parsed, objects, candidates, xyz, rgb, ids, out, *, shared_initial_view=False):
     covered_ids = [o["bbox_id"] for o in objects if "category_hypotheses" in o]
     supplemental_ids = [o["bbox_id"] for o in objects if "category_hypotheses" not in o]
     shell_ids = []
-    references = match_retrieval_categories(parsed.get("Anchor", []), objects)
-    focus = list({o["bbox_id"]: o for o in candidates + references}.values())
-    relevant_ids = {o["bbox_id"] for o in candidates + references}
+    if shared_initial_view:
+        focus, relevant_ids = [], set(covered_ids)
+    else:
+        references = match_retrieval_categories(parsed.get("Anchor", []), objects)
+        focus = list({o["bbox_id"]: o for o in candidates + references}.values())
+        relevant_ids = {o["bbox_id"] for o in focus}
     bounds = np.array([o["bbox_3d"] for o in focus])
     views = []
     angles = ((45, 50), (225, 40), (0, 89))

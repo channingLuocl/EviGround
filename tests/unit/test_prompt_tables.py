@@ -11,10 +11,14 @@ def expand(value):
         return [expand(child) for child in value]
     if not isinstance(value, dict):
         return value
-    if set(value) in ({"columns", "rows"}, {"columns", "rows", "constants"}):
+    if {"columns", "rows"} <= set(value) <= {"columns", "rows", "constants", "missing", "nested_columns"}:
+        missing = dict(value.get("missing", []))
         return [{**expand(value.get("constants", {})),
-                 **{key: expand(child) for key, child in zip(value["columns"], row)}}
-                for row in value["rows"]]
+                 **{key: expand({"columns": value["nested_columns"][key], "rows": child}
+                                if key in value.get("nested_columns", {}) else child)
+                    for column, (key, child) in enumerate(zip(value["columns"], row))
+                    if column not in missing.get(index, [])}}
+                for index, row in enumerate(value["rows"])]
     return {key: expand(child) for key, child in value.items()}
 
 
@@ -58,11 +62,66 @@ class PromptTableTests(unittest.TestCase):
         self.assertIn("constants", encoded)
         self.assertEqual(expand(encoded), value)
 
+    def test_initial_objects_keep_constant_factoring_before_prompt_serialization(self):
+        objects = [{"id": i, "category_source": "seeground_mask3d_scannet200",
+                    "category_score_type": "mask3d_foreground_softmax_probability",
+                    "category_hypotheses": [{"category": "chair", "rank": 1}],
+                    "height_m": height}
+                   for i, height in [(17, 1.2), (23, .6), (8, None)]]
+        state = {"objects": objects, "observations": []}
+        original = deepcopy(state)
+        encoded = compact_prompt_tables(compact_state(state))
+        self.assertIn("constants", encoded["objects"])
+        self.assertEqual(expand(encoded), state)
+        self.assertEqual(state, original)
+        self.assertLess(len(json.dumps(encoded)), len(json.dumps(state)))
+
     def test_constant_detection_distinguishes_boolean_integer_and_float(self):
         value = [{"value": child, "nested": [child], "id": i}
                  for i, child in enumerate((True, 1, 1.0))]
         restored = expand(compact_prompt_tables(value))
         self.assertEqual(json.dumps(restored, sort_keys=True), json.dumps(value, sort_keys=True))
+
+    def test_partial_fields_distinguish_absence_null_and_numeric_types(self):
+        value = [{"object_identifier": i, "category_source": "a repeated original category source",
+                  "category_hypotheses": [{"category": "chair", "score": .12345678912345678,
+                                            "rank": 1, "gap_from_top1": 0.0}],
+                  **({"optional_value": item} if i else {})}
+                 for i, item in enumerate((0, None, True, 1, 1.0))]
+        original = deepcopy(value)
+        encoded = compact_prompt_tables(value)
+        self.assertIn("missing", encoded)
+        self.assertEqual(json.dumps(expand(encoded), sort_keys=True), json.dumps(value, sort_keys=True))
+        self.assertEqual(value, original)
+        self.assertEqual(compact_prompt_tables(encoded), encoded)
+
+    def test_top5_field_names_are_shared_across_all_object_rows(self):
+        value = [{"object_identifier": i, "category_hypotheses": [
+            {"category": name, "rank": rank, "score": 0.12345678912345678 / (rank + i),
+             "gap_from_top1": rank * .1}
+            for rank, name in enumerate(("chair", "table", "desk", "box", "bed"), 1)]}
+                 for i in range(8)]
+        encoded = compact_prompt_tables(value)
+        self.assertIn("category_hypotheses", encoded["nested_columns"])
+        self.assertEqual(json.dumps(expand(encoded), sort_keys=True), json.dumps(value, sort_keys=True))
+        self.assertEqual(compact_prompt_tables(encoded), encoded)
+
+    def test_identical_images_are_sent_once_without_losing_view_associations(self):
+        from unittest.mock import patch
+        from eviground.grounding.react import evidence_image_parts
+
+        parts = {"a.png": {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAA"}},
+                 "copy.png": {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAA"}},
+                 "changed.png": {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAB"}}}
+        views = [{"image": name, "azimuth_deg": angle} for name, angle in
+                 [("a.png", 30), ("changed.png", 60), ("copy.png", 90)]]
+        before = deepcopy(views)
+        with patch("eviground.grounding.react.image_part", side_effect=lambda name: parts[name]):
+            unique, indices = evidence_image_parts(views)
+        self.assertEqual(indices, [0, 1, 0])
+        self.assertEqual([unique[i] for i in indices], [parts[v["image"]] for v in views])
+        self.assertEqual(views, before)
+        self.assertEqual(len(unique), 2)
 
     def test_view_references_resolve_exactly_without_reusing_changed_camera(self):
         views = [{"at": [1.1234567891234567, 2.1234567891234567, 3.1234567891234567],

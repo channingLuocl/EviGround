@@ -27,6 +27,42 @@ def gpu_sample():
     return record
 
 
+def summarize_runtime(output):
+    """Keep incomplete intervals explicit; sampled GPU load is not billed GPU time."""
+    directory = Path(output) / 'batch_executions'
+    executions = [json.loads(p.read_text()) for p in sorted(directory.glob('*.json'))]
+    completed = [e for e in executions if e.get('complete') and e.get('wall_time_s') is not None]
+    wall = sum(e['wall_time_s'] for e in completed)
+    increment = sum(e['processed_increment'] for e in completed)
+    samples, failures, gpus = 0, 0, {}
+    for path in sorted(directory.glob('*-gpu.jsonl')):
+        for line in path.read_text().splitlines():
+            try:
+                record = json.loads(line)
+            except json.JSONDecodeError:
+                failures += 1
+                continue
+            samples += 1
+            failures += bool(record.get('error'))
+            for gpu in record.get('gpus', []):
+                entry = gpus.setdefault(gpu['uuid'], dict(name=gpu['name'], utilization=[], memory_used_mib=[]))
+                for source, field in (('utilization.gpu', 'utilization'), ('memory.used', 'memory_used_mib')):
+                    try:
+                        entry[field].append(float(gpu[source]))
+                    except (ValueError, KeyError):
+                        pass
+    for entry in gpus.values():
+        for field in ('utilization', 'memory_used_mib'):
+            values = entry.pop(field)
+            entry[field] = dict(observed=len(values), mean=sum(values) / len(values) if values else None,
+                                maximum=max(values) if values else None)
+    return dict(executions=len(executions), completed_executions=len(completed),
+        incomplete_executions=len(executions) - len(completed), complete_wall_time_s=wall,
+        processed_increment=increment, throughput_samples_per_s=increment / wall if wall else None,
+        gpu_samples=samples, gpu_sample_errors=failures, gpus=gpus,
+        scope='coordinator intervals only; service startup/restarts separate; no billing estimate')
+
+
 @contextmanager
 def observe_batch(output, completed):
     identity = uuid.uuid4().hex

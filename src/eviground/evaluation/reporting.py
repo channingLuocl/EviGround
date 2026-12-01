@@ -4,6 +4,7 @@ import json
 from eviground.evaluation.run_storage import ensure_run_writable, write_json
 from eviground.evaluation.metrics import bbox_iou_3d
 from eviground.evaluation.costs import summarize_revisions
+from eviground.evaluation.selective import selective_summary
 
 
 def trajectory_metrics(trace):
@@ -39,11 +40,24 @@ def evaluate(row, prediction, log, top_k, gt_box=None):
         raise ValueError("ScanRefer evaluation requires the independent target GT box")
     iou = bbox_iou_3d(data["bbox_3d"], gt_box) if data.get("bbox_3d") and gt_box is not None else 0.0
     answered = data.get("predicted_id") is not None
+    correct = answered and (iou >= 0.25 if scanrefer else data['predicted_id'] == row['target_id'])
+    fallback_used = not answered and data.get('fallback_id') is not None
+    fallback_iou = (bbox_iou_3d(data['fallback_bbox_3d'], gt_box)
+                    if fallback_used and data.get('fallback_bbox_3d') and gt_box is not None else 0.0)
+    fallback_correct = (fallback_iou >= 0.25 if scanrefer else data.get('fallback_id') == row['target_id'])
     return {
         **row,
         "category_top_k": top_k,
         "predicted_id": data.get("predicted_id"),
-        "correct": answered and iou >= 0.25 if scanrefer else data.get("predicted_id") == row["target_id"],
+        "final_predicted_id": data.get("predicted_id") if answered else data.get("fallback_id"),
+        "correct": correct,
+        **{key: data.get(key) for key in ('fallback_id', 'fallback_bbox_3d', 'fallback',
+            'abstention_reason', 'autonomous_closed_loop', 'evidence_sufficiency')},
+        "fallback_used": fallback_used,
+        "fallback_iou_3d": fallback_iou if fallback_used else None,
+        "fallback_correct": fallback_correct if fallback_used else None,
+        "correct_with_fallback": correct if answered else fallback_used and fallback_correct,
+        "iou_3d_with_fallback": iou if answered else fallback_iou,
         "evaluation_metric": "iou25" if scanrefer else "instance_id",
         "iou_3d": iou,
         "decision_status": data.get("decision_status"),
@@ -94,6 +108,7 @@ def summarize(results, total=None):
         ),
         "evaluation_policy": "single_pass",
         "judgment_revision": summarize_revisions(results),
+        "selective": selective_summary(results, total),
     }
 
 

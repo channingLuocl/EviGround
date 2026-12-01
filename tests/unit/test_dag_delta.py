@@ -517,10 +517,30 @@ class DagDeltaTests(unittest.TestCase):
         self.assertNotIn("complete-DAG output\nshape above", later)
         # Only obsolete output-shape text is removed, not the planning rules.
         for paragraph in COMPACT_INSTRUCTIONS.split("\n\n")[1:6]:
-            self.assertIn(paragraph, later)
+            self.assertIn(paragraph.replace("Copy unchanged completed nodes\nverbatim.",
+                          "Unchanged completed nodes remain verbatim in task_dag."), later)
         self.assertIn("update for EVERY task that is still pending", later)
         self.assertIn('return monitor={"replace_plan":', later)
         self.assertIn("Round-aware policy constraint", later)
+
+    def test_tool_delta_can_omit_unchanged_current_task_without_completing_it(self):
+        schema = self.compiled_schema()
+        proposal = action() | {"monitor": delta(self.start, set())}
+        validate(proposal, schema)
+        before = deepcopy(self.monitor.plan)
+        self.assertEqual(self.monitor.decode(proposal["monitor"]), before)
+        self.assertEqual(self.monitor.plan, before)
+
+    def test_annealing_rules_are_visible_once_and_match_the_recorded_policy(self):
+        result, calls = self.run_ground([
+            action() | {"monitor": self.monitor.encode(self.start)},
+            action("finish", 1) | {"monitor": delta(self.finished(), {"n1", "n11"})}])
+        for call, policy in zip(calls, result["active_trace"]["policy_annealing_history"]):
+            messages = call.args[0]
+            feedback = expand(json.loads(messages[-1]["content"][-1]["text"]))
+            for key in ("guidance", "correction_policy"):
+                self.assertEqual(feedback["policy_annealing"][key], policy[key])
+                self.assertNotIn(policy[key], messages[0]["content"])
 
     def test_delta_cannot_bypass_category_inspection(self):
         answers = [action() | {"monitor": self.monitor.encode(self.start)},

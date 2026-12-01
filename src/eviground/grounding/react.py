@@ -6,7 +6,7 @@ from time import perf_counter
 import numpy as np
 from eviground.categories.hypotheses import CATEGORY_INSTRUCTIONS
 from eviground.categories.retrieval import distance_pair_metrics
-from eviground.api.client import chat, image_part, parse_json_object
+from eviground.api.client import APIError, chat, image_part, parse_json_object
 from eviground.grounding.bindings import matching_hypotheses
 from eviground.geometry.measurements import frame_coordinates, precision_evidence
 from eviground.api.response_schemas import (
@@ -22,8 +22,13 @@ from eviground.grounding.settings import (
     dag_monitor_enabled, dag_repair_limit, evidence_policy, settings,
     policy_annealing_enabled, successful_tool_budget_enabled, decision_max_tokens,
     dialogue_history_enabled, dag_wire_format, action_no_repeat_enabled,
+    paper_ablation_enabled, max_decision_rounds, stagnation_rounds,
 )
 from eviground.grounding.annealing import policy_state
+from eviground.grounding.paper_decision import (
+    FinishNeedsEvidence, condition_requirements, condition_check_schema, update_condition_checks,
+    verify_remaining_candidate, monitor_progress,
+)
 
 INSTRUCTIONS = "Locate the object described by the original utterance. You control evidence acquisition.\nRead the scene, compare the plausible target instances, and request the next observation that can\ndistinguish them. Then reconsider the alternatives using the returned evidence. There is no fixed\nsequence of tools. Every request and final choice must be grounded in the original description.\n\nActions:\n- inspect: render 1-12 focus_ids in panels of at most 6, including targets AND references. Use isolated to compare\n  category, shape, texture or color without contamination. Use scene to see their physical context.\n  Choose azimuth_deg in [0,360) and elevation_deg in [10,75] to expose the unresolved property.\n  Null camera angles use the tool's documented defaults: azimuth=315, elevation=30 degrees.\n  Isolated tiles have separate cameras and scales; their placement/size is not a spatial relation.\n- measure: supply focus_ids for the objects to compare. Returns measured dimensions, pair distances,\n  overlap and sorted size orders. For observer-relative order supply frame: origin_ids=[] means room\n  center, otherwise the mean center of those instances; facing_ids defines the group being faced.\n  For 'from A facing B', origin_ids is A and facing_ids is B. For 'room center facing B', use\n  origin_ids=[] and facing_ids=B. An object being faced is NOT the observer origin. For 'looking\n  at both targets', use the visually bound target group as facing_ids. Never use identical origin\n  and facing groups. Without a directional clause use frame=null; distances need no observer frame.\n  Both groups must follow the description and visible layout. Use frame=null for other measurements.\n  The returned selected_observer_frame is conditional on YOUR chosen groups. Bind the described\n  references and comparison group first. Include all plausible comparison members, not just a guess.\n  Measurements are observations, not proof that a reference/category interpretation is correct.\n- finish: choose one allowed_target_id, or null if essential evidence is unavailable. Give compact\n  evidence, name the actual reference IDs, and state unresolved assumptions. Return one final choice.\n\nUse inspect when category alternatives, a reference's color, an object's visible part or facing\ndirection are unresolved. Use measure when distance, support, height, order or grouping separates\nthe plausible objects. Inspect references as needed; a convenient reference ID is not a bound noun.\nPrefer a discriminating observation to repeating an unchanged view or merely confirming a guess.\nAll clauses must refer to a compatible assignment of target and reference instances. Keep negation,\nthe exact comparison group, and noun attachment. The original utterance outranks the parser summary.\nClassifier ranks are fallible priors. A rank-2 category can win with visible support; rank-1 gets\npreference only if the remaining evidence is comparable. Never use image left as speaker left.\ngap_from_top1 is the difference between uncalibrated classifier scores, NOT a probability. Within\none instance, a small gap denotes a closer classifier alternative than a large gap. It does not\nestablish the category, and should not be compared using a probability cutoff.\nTop-5 recall expands the pool; it does not make all five names true. Before choosing an alternative-only\ntarget category, inspect that instance and plausible primary-category rivals. Geometry alone cannot\nturn a monitor stand into a monitor, or a toilet into a stool. A finish without that inspection is\ndeferred while a tool call remains. Check reference categories and their qualifiers independently;\ndo not select whichever door, desk or shelf happens to make a convenient distance minimum.\nFor a nested relation such as an object ON a desk, first bind the object to its actual support desk\nusing overlap and vertical surface gap; only then compare targets relative to that SAME desk.\nPreserve every clause: color, visible part, group, negation and relative order cannot be replaced by\nnearest, largest or highest. If one clause distinguishes the current best two candidates, acquire\nevidence for that clause before finishing. State what distinguishes the winner from its best rival.\nWhen no observer is given, explicitly state any assumed frame; do not reverse numeric order to\nsupport a preferred ID. AABB dimensions alone do not identify the head or foot of a bed.\nAn unobserved attribute stays unknown. Return the best supported target despite minor uncertainty,\nbut do not invent appearance, references or evidence. Unknown does not eliminate an alternative.\n\nKeep reason within 60 words, evidence within 4 entries, and each observation within 35 words.\nEvery evidence source_quote must be the COMPLETE original description verbatim. For inspect or\nmeasure, use predicted_id=null and evidence=[]. For inspect and finish use frame=null. For finish use\nfocus_ids=[], context=null, azimuth_deg=null and elevation_deg=null. Return a single top-level JSON\nOBJECT with the schema keys, never an array containing an object.\n"
 
@@ -212,7 +217,12 @@ TABLE_INSTRUCTIONS = (
     '\nAn object array encoded as {"columns":[...],"rows":[[...],...]} '
     'contains one object per row: pair each column name with that row value. '
     'Merge any table constants into EVERY row. This encoding may be nested; '
-    'preserve all values and row order.\n'
+    'preserve all values and row order. A table missing entry [R,[C,...]] '
+    'means omit those column indices from row R (zero-based); it is not null. '
+    'For a field in nested_columns, each cell is itself rows using that shared '
+    'column list, so nested field names are written once. '
+    'view_image_indices, when present, maps each views entry to its zero-based '
+    'image part in this user message. Reused indices have identical image bytes.\n'
 )
 
 
@@ -225,19 +235,48 @@ def compact_prompt_tables(value):
     rows = [compact_prompt_tables(child) for child in value]
     if len(rows) < 2 or not all(isinstance(row, dict) for row in rows):
         return rows
-    columns = list(rows[0])
-    if not columns or any(set(row) != set(columns) for row in rows):
+    columns = list(dict.fromkeys(key for row in rows for key in row))
+    if not columns:
         return rows
     def encoded(item):
         return json.dumps(item, ensure_ascii=False, separators=(",", ":"))
-    table = {"columns": columns, "rows": [[row[key] for key in columns] for row in rows]}
+    table = {"columns": columns, "rows": [[row.get(key) for key in columns] for row in rows]}
+    missing = [[i, [j for j, key in enumerate(columns) if key not in row]]
+               for i, row in enumerate(rows) if any(key not in row for key in columns)]
+    if missing:
+        table["missing"] = missing
     constants = {key: rows[0][key] for key in columns
-                 if all(encoded(row[key]) == encoded(rows[0][key]) for row in rows)}
+                 if key in rows[0] and all(key in row and encoded(row[key]) == encoded(rows[0][key])
+                                           for row in rows)}
     variable_columns = [key for key in columns if key not in constants]
     factored = {"columns": variable_columns,
-                "rows": [[row[key] for key in variable_columns] for row in rows],
+                "rows": [[row.get(key) for key in variable_columns] for row in rows],
                 "constants": constants}
+    if missing:
+        factored["missing"] = [[i, [j for j, key in enumerate(variable_columns) if key not in rows[i]]]
+                               for i, _ in missing]
+    for candidate in (table, factored):
+        for index, key in enumerate(candidate["columns"]):
+            cells = [row[index] for row in candidate["rows"]]
+            if (all(isinstance(cell, dict) and set(cell) == {"columns", "rows"} for cell in cells)
+                    and all(cell["columns"] == cells[0]["columns"] for cell in cells)):
+                candidate.setdefault("nested_columns", {})[key] = cells[0]["columns"]
+                for row, cell in zip(candidate["rows"], cells):
+                    row[index] = cell["rows"]
     return min((rows, table, factored), key=lambda item: len(encoded(item)))
+
+
+def evidence_image_parts(views):
+    """Send byte-identical images once, keeping every view's image association."""
+    parts, indices, seen = [], [], {}
+    for view in views:
+        part = image_part(view["image"])
+        identity = json.dumps(part, sort_keys=True)
+        if identity not in seen:
+            seen[identity] = len(parts)
+            parts.append(part)
+        indices.append(seen[identity])
+    return parts, indices
 
 
 def compact_state(state, monitor=None):
@@ -289,7 +328,7 @@ def compact_state(state, monitor=None):
             for requirement in state["monitor_requirements"]
         ]
     if "objects" in state:
-        result["objects"] = table(state["objects"])
+        result["objects"] = compact_prompt_tables(state["objects"])
     measured_fields = ("objects", "directed_pair_measurements", "sorted_object_orders",
                        "conditional_observer_frames")
     measured_values = {}
@@ -378,41 +417,35 @@ def constrained_delta_monitor_schema(schema, action, shared, selected=False, pen
         }} for node_id in ids]}]
     if action != "finish":
         ids = [i for i in p["current_node_id"]["enum"] if i != "n11"]
+        p["current_node_id"] = enum(*ids)
         full["current_node_id"]["enum"].remove("n11")
-        pending = p["node_updates"]["items"]["anyOf"][0]
-        remaining = json.loads(json.dumps(p["node_updates"]["items"]))
-        remaining["anyOf"][1]["properties"]["id"] = enum(*ids)
-        remaining = reuse(remaining, p["node_updates"]["items"])
-        remaining = reuse(remaining, remaining)
         variants = []
         for current in ids:
             branch = json.loads(json.dumps(delta))
             fields = branch["properties"]
-            checkpoint = json.loads(json.dumps(pending))
-            checkpoint["properties"]["id"] = enum(current)
-            fields["node_updates"].update(
-                prefixItems=[reuse(checkpoint, pending)], items=remaining, minItems=1)
             fields["current_node_id"] = enum(current)
+            updates = fields["node_updates"]["items"]["anyOf"]
+            other_ids = [node_id for node_id in ids if node_id != current]
+            if other_ids:
+                updates[1]["properties"]["id"] = enum(*other_ids)
+            else:
+                fields["node_updates"]["items"] = updates[0]
             variants.append(reuse(branch, delta))
-        # Full replanning still passes through the original semantic validator.
+        # The unchanged current task stays in the controller's accepted DAG.
         return {"anyOf": [*variants, reuse(replacement, schema["anyOf"][1])]}
     p["current_node_id"] = enum("n11")
     full["current_node_id"] = enum("n11")
     if selected:
-        # Explicitly emit the verification checkpoint first. The model must still
-        # supply its binding, existing evidence and conclusion; nothing is filled.
+        # Every pending task still needs an explicit supported completion.
         completed = json.loads(json.dumps(p["node_updates"]["items"]["anyOf"][1]))
-        verification = json.loads(json.dumps(completed))
-        verification["properties"]["id"] = enum("n11")
-        completed["properties"]["id"]["enum"].remove("n11")
-        checkpoints = [verification]
-        for node_id in pending_node_ids:
-            if node_id != "n11":
-                checkpoint = json.loads(json.dumps(completed))
-                checkpoint["properties"]["id"] = enum(node_id)
-                checkpoints.append(checkpoint)
-        p["node_updates"].update(
-            prefixItems=checkpoints, items=completed, minItems=len(checkpoints))
+        checkpoints = []
+        for node_id in sorted(pending_node_ids, key=lambda node_id: node_id != "n11"):
+            checkpoint = json.loads(json.dumps(completed))
+            checkpoint["properties"]["id"] = enum(node_id)
+            checkpoints.append(checkpoint)
+        p["node_updates"].update(items=completed, minItems=len(checkpoints))
+        if checkpoints:
+            p["node_updates"]["prefixItems"] = checkpoints
         p["reopen_node_ids"]["maxItems"] = 0
         full["nodes"]["items"] = full["nodes"]["items"]["anyOf"][1]
         full["verification"] = full["verification"]["anyOf"][1]
@@ -543,6 +576,9 @@ def ground(query, parsed, objects, candidates, xyz, rgb, ids, out, calls, trace,
     from eviground.rendering.overview import scene_views, validate_decision
     from eviground.grounding.action_repetition import exclude_acquired_actions
 
+    paper = paper_ablation_enabled()
+    shared_limit = max_decision_rounds()
+    stagnant_limit = stagnation_rounds() if paper else None
     no_repeat = action_no_repeat_enabled()
     if no_repeat:
         from eviground.api.client import request_options
@@ -560,7 +596,7 @@ def ground(query, parsed, objects, candidates, xyz, rgb, ids, out, calls, trace,
         {
             "action": enum(*available),
             "reason": REASON,
-            "focus_ids": {**array({"type": "integer", "enum": sorted(known)}), "maxItems": 8},
+            "focus_ids": {**array({"type": "integer", "enum": sorted(known)}), "maxItems": 12 if paper else 8},
             "context": nullable(enum("scene", "isolated")),
             "azimuth_deg": nullable({"type": "number", "minimum": 0, "exclusiveMaximum": 360}),
             "elevation_deg": nullable({"type": "number", "minimum": 10, "maximum": 75}),
@@ -602,6 +638,7 @@ def ground(query, parsed, objects, candidates, xyz, rgb, ids, out, calls, trace,
         schema["properties"]["monitor"] = monitor.schema(compact=compact)
         schema["required"].append("monitor")
         instructions += MONITOR_INSTRUCTIONS
+    plain_conditions = condition_requirements(query, parsed) if paper and monitor is None else None
     if compact:
         instructions = PLANNER + "\nAvailable actions: " + ", ".join(available)
         instructions += "\nEvidence policy: " + json.dumps(policy)
@@ -611,18 +648,29 @@ def ground(query, parsed, objects, candidates, xyz, rgb, ids, out, calls, trace,
             # One missing-condition entry per registered requirement is enough;
             # an unbounded repeated clause has exhausted real model outputs.
             schema["properties"]["unresolved"]["maxItems"] = len(monitor.requirements)
+    if plain_conditions is not None:
+        schema["required"].append("condition_checks")
+        instructions += (
+            "\nRecord new condition_checks after reading the evidence. Each updates the verdict for one "
+            "condition_id and target_id and cites an evidence_id covering that target. Use supports or "
+            "rules_out only when the cited evidence supports that judgment. Keep uncertain conditions "
+            "unresolved. Before a non-null finish, evidence must support every condition for the chosen "
+            "target and rule out each plausible rival. If unsure, seek evidence or return null."
+        )
     delta_wire = dag_wire_format() == "delta"
     if delta_wire and (not compact or monitor is None):
         raise ValueError("Delta DAG wire format requires compact prompts and the DAG Monitor")
+    progress_record = "condition checks" if plain_conditions is not None else "DAG"
     instructions += ("\nActions in unavailable_evidence_actions have already produced observations. "
-                     "Use those results to update the DAG; do not request them again. "
+                     f"Use those results to update the {progress_record}; do not request them again. "
                      "Reordering IDs or changing reason/monitor does not create new evidence. "
                      "Choose a different useful object group, context, camera or observer frame, "
                      "or finish only when the original verification rules are satisfied.")
     timings = trace.setdefault("stage_timings_s", {})
     render_started = perf_counter()
     try:
-        overview = scene_views(parsed, objects, candidates, xyz, rgb, ids, out)
+        overview = (scene_views(parsed, objects, candidates, xyz, rgb, ids, out, shared_initial_view=True)
+                    if paper else scene_views(parsed, objects, candidates, xyz, rgb, ids, out))
     finally:
         timings["initial_render"] = perf_counter() - render_started
     trace["rendered_panel_count"] = len(overview)
@@ -639,6 +687,7 @@ def ground(query, parsed, objects, candidates, xyz, rgb, ids, out, calls, trace,
             {
                 "category": h["category"],
                 "rank": h["rank"],
+                **({"score": h["score"]} if "score" in h else {}),
                 "gap_from_top1": round(h["gap_from_top1"], 4),
             }
             for h in by_id[row["id"]].get("category_hypotheses", [])
@@ -705,20 +754,50 @@ def ground(query, parsed, objects, candidates, xyz, rgb, ids, out, calls, trace,
     successful_budget = successful_tool_budget_enabled()
     annealing = policy_annealing_enabled()
     repair_limit = dag_repair_limit() if successful_budget else 0
-    decision_limit = (limit if successful_budget else tool_limit) + repair_limit + 1
+    decision_limit = shared_limit or (limit if successful_budget else tool_limit) + repair_limit + 1
     trace["policy_annealing_enabled"] = annealing
     trace["policy_annealing_history"] = []
     tool_calls_used, repair_failures, repair_calls_used = 0, 0, 0
     decision = None
     termination_reason = None
     repair_reason = "DAG validation repair budget exhausted" if monitor is not None else "ReAct validation repair budget exhausted"
+    condition_checks = {}
+    if paper:
+        trace["paper_finish_checks"] = []
+        trace["paper_finish_checks_assessable"] = True
+        trace["paper_progress"] = []
+        trace["react_decision_calls"] = 0
+        trace["max_decision_rounds"] = decision_limit
+        stagnant = 0
+        previous_progress = set()
+    if plain_conditions is not None:
+        payload["condition_requirements"] = plain_conditions
+        evidence_objects = {"initial": known}
     for step in range(decision_limit):
         if observations and (observations[-1].get('error')
                              or observations[-1].get('no_evidence_acquired')
                              or observations[-1].get('tool') == 'finish_check'):
             repair_calls_used += 1
-        remaining_tools = max(0, tool_limit - (tool_calls_used if successful_budget else step))
         last_decision = step == decision_limit - 1
+        forced_stall = False
+        if paper and step:
+            progress = (monitor_progress(monitor.plan) if monitor is not None else {
+                (*pair, row["verdict"]) for pair, row in condition_checks.items()
+            })
+            advanced = progress != previous_progress
+            previous_progress = progress
+            new_evidence = bool(observations and observations[-1].get("tool") in ("render", "measure")
+                                and not observations[-1].get("error")
+                                and not observations[-1].get("no_evidence_acquired"))
+            stagnant = 0 if advanced or new_evidence else stagnant + 1
+            trace["paper_progress"].append({"step": step - 1, "new_evidence": new_evidence,
+                                            "task_progress": advanced, "consecutive_stagnant": stagnant})
+            forced_stall = stagnant >= stagnant_limit
+        if paper:
+            remaining_tools = decision_limit - step - 1 if len(available) > 1 and not forced_stall else 0
+        else:
+            remaining_tools = max(0, tool_limit - (tool_calls_used if successful_budget else step))
+        finish_only = last_decision or forced_stall or remaining_tools == 0
         state = {
             **payload,
             "unavailable_evidence_actions": [json.loads(item) for item in sorted(signatures)],
@@ -746,17 +825,24 @@ def ground(query, parsed, objects, candidates, xyz, rgb, ids, out, calls, trace,
         if monitor is not None:
             state.update(monitor.context(observations))
             state["required_inspection_ids"] = sorted(required_inspections - inspected)
-        if successful_budget:
+        if plain_conditions is not None:
+            state["condition_checks"] = list(condition_checks.values())
+        if successful_budget and not paper:
             state["remaining_plan_repairs"] = max(0, repair_limit - repair_failures)
         round_instructions = instructions if compact else instructions + CATEGORY_INSTRUCTIONS
         if no_repeat:
             round_instructions += "\nUse whole-degree camera angles or null; fractional changes do not supply a new observation."
         if annealing:
-            guidance = policy_state(step, decision_limit, remaining_tools, last_decision)
+            guidance = policy_state(step, decision_limit, remaining_tools, finish_only)
             state["policy_annealing"] = guidance
             trace["policy_annealing_history"].append({"step": step, **guidance})
-            round_instructions += ("\nRound-aware policy constraint (sampling temperature is unchanged): "
-                                   + guidance["guidance"] + " " + guidance["correction_policy"])
+            round_instructions += (
+                "\nRound-aware policy constraint: follow policy_annealing in the "
+                "controller feedback; sampling temperature is unchanged." if compact else
+                "\nRound-aware policy constraint (sampling temperature is unchanged): "
+                + guidance["guidance"] + " " + guidance["correction_policy"])
+            if paper and compact:
+                round_instructions += "\n" + guidance["guidance"] + " " + guidance["correction_policy"]
         action_schema = json.loads(json.dumps(schema))
         if compact and monitor is not None:
             if delta_wire and monitor.plan is not None:
@@ -772,11 +858,15 @@ def ground(query, parsed, objects, candidates, xyz, rgb, ids, out, calls, trace,
                 if monitor.plan is None:
                     (action_schema["properties"]["monitor"], action_schema["$defs"]) = (
                         constrained_initial_monitor_schema(action_schema["properties"]["monitor"]))
-        if remaining_tools == 0 or last_decision:
+        if plain_conditions is not None:
+            action_schema["properties"]["condition_checks"] = condition_check_schema(plain_conditions, allowed, evidence_objects)
+        if finish_only:
             action_schema["properties"]["action"] = enum("finish")
+            if paper and not annealing:
+                round_instructions += "\nVerify using existing evidence and return finish. Return null if any essential condition remains unverified."
         if compact:
             action_schema = constrained_action_schema(
-                action_schema, ["finish"] if remaining_tools == 0 or last_decision else available,
+                action_schema, ["finish"] if finish_only else available,
                 pending_node_ids=[n["id"] for n in monitor.plan["nodes"] if n["status"] == "pending"]
                 if delta_wire and monitor is not None and monitor.plan is not None else (),
             )
@@ -832,9 +922,17 @@ def ground(query, parsed, objects, candidates, xyz, rgb, ids, out, calls, trace,
             model_state = compact_prompt_tables(model_state)
             feedback = compact_prompt_tables(feedback)
             round_instructions += TABLE_INSTRUCTIONS
+        if compact:
+            image_parts, image_indices = evidence_image_parts(request_views)
+            if len(image_parts) != len(request_views):
+                model_state["view_image_indices"] = image_indices
+            call["sent_image_count"] = len(image_parts)
+            call["view_image_indices"] = image_indices
+        else:
+            image_parts = [image_part(v["image"]) for v in request_views]
         user_content = [{"type": "text", "text": json.dumps(
             model_state, ensure_ascii=False, **({"separators": (",", ":")} if compact else {}))},
-            *[image_part(v["image"]) for v in request_views]]
+            *image_parts]
         if feedback is not None:
             user_content.append({"type": "text", "text": json.dumps(
                 feedback, ensure_ascii=False, separators=(",", ":"))})
@@ -853,6 +951,27 @@ def ground(query, parsed, objects, candidates, xyz, rgb, ids, out, calls, trace,
             json_mode=True,
             **schema_kwargs("react_action", action_schema),
             )
+        except APIError as exc:
+            diagnostic = exc.diagnostic
+            if (diagnostic.get("failure_kind") != "response_schema"
+                    and diagnostic.get("stage") != "response_json_parse"):
+                raise
+            if paper:
+                trace["paper_finish_checks_assessable"] = False
+            call.update(error=str(exc), api_diagnostic=diagnostic, usage=diagnostic.get("usage"))
+            repair_failures += 1
+            error = diagnostic.get("validation_error", str(exc))
+            observation = {"tool": "response_check", "error": error, "no_evidence_acquired": True}
+            observations.append(observation)
+            trace["steps"].append({"action": {"action": "response_check"}, "observation": observation})
+            save_progress()
+            if finish_only or not paper:
+                decision = {"predicted_id": None, "reason": str(exc), "evidence": [], "unresolved": [error]}
+                trace["terminal_response_failure"] = diagnostic["failure_kind"]
+                termination_reason = ("stagnation" if forced_stall else "budget_exhausted" if finish_only
+                                      else "invalid_model_response")
+                break
+            continue
         finally:
             timings["model_requests"] = timings.get("model_requests", 0) + perf_counter() - request_started
         call.update(
@@ -871,26 +990,44 @@ def ground(query, parsed, objects, candidates, xyz, rgb, ids, out, calls, trace,
         actions.append(action)
         if action.get("action") not in available:
             raise ValueError("ReAct returned an unavailable action")
-        if monitor is not None or successful_budget:
+        finish_check = None
+        if paper and action["action"] == "finish":
+            finish_check = {"step": step, "predicted_id": action.get("predicted_id"),
+                            "before_final_verification": not finish_only, "rejected_unverified_condition": False}
+            trace["paper_finish_checks"].append(finish_check)
+        if monitor is not None or successful_budget or paper:
             try:
                 if action["action"] == "finish":
                     validate_decision(action, query, allowed, known)
+                if plain_conditions is not None:
+                    update_condition_checks(condition_checks, action["condition_checks"], plain_conditions,
+                                            allowed, evidence_objects)
+                    if action["action"] == "finish":
+                        if action.get("predicted_id") is not None:
+                            if action.get("unresolved"):
+                                raise FinishNeedsEvidence("Finish cannot select a target while conditions remain unresolved")
+                            verify_remaining_candidate(action, condition_checks, plain_conditions, allowed)
+                        elif not any(text.strip() for text in action.get("unresolved", [])):
+                            raise ValueError("Abstention must state missing evidence in unresolved")
                 if monitor is not None:
                     action["monitor"] = monitor.decode(action.get("monitor"))
                     event = monitor.update(action.get("monitor"), action, observations)
                     trace["dag_monitor_current_node_id"] = event["current_node_id"]
             except ValueError as exc:
                 repair_failures += 1
+                if finish_check is not None:
+                    finish_check["rejected_unverified_condition"] = isinstance(exc, FinishNeedsEvidence)
                 if monitor is not None and monitor.plan is not None:
                     trace["dag_monitor_current_node_id"] = monitor.plan["current_node_id"]
                 observation = {"tool": "monitor_check" if monitor is not None else "finish_check", "error": str(exc),
                                "no_evidence_acquired": True}
                 observations.append(observation)
                 trace["steps"].append({"action": action, "observation": observation})
-                if last_decision or repair_failures > repair_limit:
-                    decision = {"predicted_id": None, "reason": repair_reason,
+                if (finish_only if paper else last_decision or repair_failures > repair_limit):
+                    decision = {"predicted_id": None, "reason": str(exc) if paper else repair_reason,
                                 "evidence": [], "unresolved": [str(exc)]}
-                    termination_reason = "repair_exhausted"
+                    termination_reason = ("stagnation" if forced_stall else
+                                          "budget_exhausted" if paper and last_decision else "repair_exhausted")
                     break
                 continue
         if action.get("action") == "finish":
@@ -899,8 +1036,10 @@ def ground(query, parsed, objects, candidates, xyz, rgb, ids, out, calls, trace,
             if (policy["category_inspection_required"]
                     and best_ranks.get(oid) in (2, 3, 4, 5) and oid not in inspected):
                 gap = "The selected target is an alternative-only category match and has not been visibly inspected. Inspect it with plausible primary matches; distance alone is not category evidence."
-                if remaining_tools > 0 and not last_decision:
-                    if monitor is not None and repair_failures < repair_limit and "inspect" in available:
+                if finish_check is not None:
+                    finish_check["rejected_unverified_condition"] = True
+                if not finish_only:
+                    if monitor is not None and (paper or repair_failures < repair_limit) and "inspect" in available:
                         required_inspections.add(oid)
                         event = monitor.require_inspection(oid, observations)
                         trace["dag_monitor_current_node_id"] = event["current_node_id"]
@@ -913,16 +1052,18 @@ def ground(query, parsed, objects, candidates, xyz, rgb, ids, out, calls, trace,
                     )
                     if successful_budget:
                         repair_failures += 1
-                        if repair_failures > repair_limit:
+                        if not paper and repair_failures > repair_limit:
                             decision = {"predicted_id": None, "reason": repair_reason,
                                         "evidence": [], "unresolved": [gap]}
                             termination_reason = "repair_exhausted"
                             break
                     continue
                 decision.setdefault("unresolved", []).append(gap)
-                if monitor is not None or successful_budget:
+                if monitor is not None or successful_budget or paper:
                     decision["predicted_id"] = None
-            if last_decision or (remaining_tools == 0 and len(available) > 1):
+            if forced_stall:
+                termination_reason = "stagnation"
+            elif last_decision or (remaining_tools == 0 and len(available) > 1):
                 termination_reason = "budget_exhausted"
             break
         if remaining_tools == 0 or last_decision:
@@ -1017,13 +1158,19 @@ def ground(query, parsed, objects, candidates, xyz, rgb, ids, out, calls, trace,
         if monitor is not None:
             observation["evidence_id"] = f"observation_{step + 1}"
             observation["monitor_node_id"] = monitor.plan["current_node_id"]
+        elif plain_conditions is not None and not observation.get("no_evidence_acquired"):
+            evidence_id = f"observation_{step + 1}"
+            observation["evidence_id"] = evidence_id
+            evidence_objects[evidence_id] = set(observation.get("focus_ids", [])) | {
+                row["id"] for row in observation.get("objects", [])
+            }
         if not observation.get("no_evidence_acquired"):
             tool_calls_used += 1
-        elif successful_budget:
+        elif successful_budget or paper:
             repair_failures += 1
         observations.append(observation)
         trace["steps"].append({"action": action, "observation": observation})
-        if successful_budget and repair_failures > repair_limit:
+        if not paper and successful_budget and repair_failures > repair_limit:
             decision = {"predicted_id": None, "reason": repair_reason,
                         "evidence": [], "unresolved": [observation["error"]]}
             termination_reason = "repair_exhausted"
@@ -1048,9 +1195,12 @@ def ground(query, parsed, objects, candidates, xyz, rgb, ids, out, calls, trace,
         "accounting": "successful_tools" if successful_budget else "nonterminal_decisions",
         "evidence_limit": limit, "available_tool_limit": tool_limit, "repair_limit": repair_limit,
         "max_decision_calls": decision_limit, "successful_tool_calls": tool_calls_used,
-        "failed_checks": repair_failures, "decision_calls": len(actions),
+        "failed_checks": repair_failures, "decision_calls": trace.get("react_decision_calls", len(actions)),
         "repair_calls": repair_calls_used,
     }
+    if paper:
+        trace["react_budget"].update(accounting="decision_rounds", evidence_limit=None,
+                                     available_tool_limit=None, repair_limit=None)
     if monitor is not None:
         trace["dag_monitor_budget"] = trace["react_budget"]
     trace["termination_cause"] = termination_reason or ("supported_finish" if oid is not None else "abstained")

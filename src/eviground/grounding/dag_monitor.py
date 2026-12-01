@@ -5,7 +5,8 @@ from itertools import permutations
 import re
 
 from eviground.api.response_schemas import TEXT, REASON, array, enum, obj
-from eviground.grounding.settings import evidence_inventory
+from eviground.grounding.paper_decision import FinishNeedsEvidence
+from eviground.grounding.settings import evidence_inventory, paper_ablation_enabled
 
 
 INSTRUCTIONS = """
@@ -163,8 +164,8 @@ The current task_dag is the complete authoritative plan. On this turn, return
 monitor as node_updates, current_node_id, reopen_node_ids and revision_reason.
 Follow the field order enforced by the decoder. The entire proposal is still
 validated before any tool or finish executes.
-Besides the required checkpoint described below, node_updates contains only
-nodes whose state changes; omit other unchanged nodes.
+node_updates contains only nodes whose state changes; omit unchanged nodes.
+Use node_updates=[] when no node state changes.
 For each changed node give its id, status, bound_object_ids, evidence_ids,
 conclusion and excluded_target_ids. Keep its goal, dependencies, source quotes
 and requirement assignments: the controller retains those exact definitions.
@@ -172,14 +173,12 @@ Read the acquired observations and update supported tasks before choosing the
 next action. A completed comparison and final verification may be recorded in
 the same response if all clauses are supported. A non-null finish still needs
 every task completed and current_node_id=n11; pending tasks cannot finish.
-For a non-null finish, node_updates must explicitly start with the completed
-n11 verification checkpoint, followed by any other changed completed tasks.
-Supply its actual binding, existing evidence IDs and observed conclusion even
-if its state is unchanged. When finishing with a delta, also include a completed
+For a non-null finish, if n11 is pending, start node_updates with its completed
+verification update, including its actual binding, evidence and conclusion.
+When finishing with a delta, also include a completed
 update for EVERY task that is still pending in task_dag; omitted tasks stay pending.
-For a tool action, node_updates starts with its current
-evidence node as pending, even if unchanged. Only later updates may complete
-other evidence tasks; verification remains pending while a tool is requested.
+For a tool action, the retained or updated current evidence node must be pending;
+verification remains pending while a tool is requested.
 Never request a tool from a completed node. A tool must not use n11.
 To add/remove tasks, change dependencies, goals or requirement assignments,
 return monitor={"replace_plan": <complete revised compact DAG>} instead.
@@ -194,6 +193,8 @@ def compact_delta_instructions():
     rules = COMPACT_INSTRUCTIONS.split("\nWire-shape example ONLY,", 1)[0]
     rules = rules.replace("Return monitor as a complete task DAG on every action. ",
                           "The supplied task_dag is the complete accepted plan. ", 1)
+    rules = rules.replace("Copy unchanged completed nodes\nverbatim.",
+                          "Unchanged completed nodes remain verbatim in task_dag.")
     wire = DELTA_INSTRUCTIONS.replace(
         "For this turn ONLY, the following serialization replaces the complete-DAG output\n"
         "shape above; all planning, evidence and completion semantics remain unchanged.",
@@ -563,12 +564,16 @@ class DagMonitor:
                  "invalidated_node_ids": sorted(invalidated),
                  "reactivated_target_ids": sorted(after - before),
                  "active_target_ids": sorted(after), "plan": deepcopy(plan)}
+        if paper_ablation_enabled():
+            event["reopened_completed_node_ids"] = sorted(
+                i for i in invalidated & set(by_id) if i in old and old[i]["status"] == "completed"
+            )
         if normalized_binding:
             event["normalized_final_binding"] = True
         if discarded_exclusions:
             event["discarded_exclusions"] = discarded_exclusions
 
-        def reject_action(message):
+        def reject_action(message, error=ValueError):
             if invalidated or discarded_exclusions:
                 event["action_error"] = message
                 self.plan = plan
@@ -577,11 +582,14 @@ class DagMonitor:
                           "Unsupported exclusions discarded; those targets remain active.")
                 message = (f"{prefix} "
                            f"Ready node IDs: {self.ready_ids()}. Action rejected: {message}")
-            raise ValueError(message)
+            raise error(message)
 
         if action["action"] not in current["allowed_actions"]:
+            early_finish = (action["action"] == "finish" and action.get("predicted_id") is not None
+                            and any(n["status"] != "completed" for n in nodes))
             reject_action(f"Action {action['action']} is not allowed by current stage {current['id']}; "
-                          f"allowed actions: {current['allowed_actions']}")
+                          f"allowed actions: {current['allowed_actions']}",
+                          FinishNeedsEvidence if early_finish else ValueError)
         if action["action"] != "finish":
             if current["status"] != "pending" or any(by_id[d]["status"] != "completed"
                                                       for d in current["depends_on"]):
@@ -590,10 +598,11 @@ class DagMonitor:
         elif action.get("predicted_id") is not None:
             incomplete = [n["id"] for n in nodes if n["status"] != "completed"]
             if current is not final:
-                reject_action(f"Finish must use final verification node {final['id']}")
+                reject_action(f"Finish must use final verification node {final['id']}",
+                              FinishNeedsEvidence if incomplete else ValueError)
             if incomplete:
                 reject_action(f"Finish needs completed tasks: recheck {incomplete} using existing evidence "
-                              "or acquire missing evidence before finishing")
+                              "or acquire missing evidence before finishing", FinishNeedsEvidence)
             if self.active_ids(plan) != [action["predicted_id"]]:
                 reject_action(f"Finish needs one active target matching predicted_id; "
                               f"active targets: {self.active_ids(plan)}")
@@ -601,7 +610,7 @@ class DagMonitor:
                 reject_action(f"Final binding {current['bound_object_ids']} conflicts with "
                               f"predicted_id {action['predicted_id']}")
             if action.get("unresolved"):
-                reject_action("Finish cannot select a target while conditions remain unresolved")
+                reject_action("Finish cannot select a target while conditions remain unresolved", FinishNeedsEvidence)
         elif not any(text.strip() for text in action.get("unresolved", [])):
             reject_action("Abstention must state missing evidence in unresolved; "
                           f"pending task IDs: {[n['id'] for n in nodes if n['status'] != 'completed']}")

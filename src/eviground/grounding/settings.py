@@ -45,6 +45,36 @@ def decision_max_tokens():
     return value
 
 
+def paper_ablation_enabled():
+    raw = os.getenv("EVIGROUND_PAPER_ABLATION", "0").strip()
+    if raw not in ("0", "1"):
+        raise ValueError("EVIGROUND_PAPER_ABLATION must be 0 or 1")
+    return raw == "1"
+
+
+def max_decision_rounds():
+    raw = os.getenv("EVIGROUND_MAX_DECISION_ROUNDS")
+    if raw is None and not paper_ablation_enabled():
+        return None
+    try:
+        value = int(raw)
+    except (TypeError, ValueError):
+        raise ValueError("EVIGROUND_MAX_DECISION_ROUNDS must be a positive integer") from None
+    if value < 1:
+        raise ValueError("EVIGROUND_MAX_DECISION_ROUNDS must be a positive integer")
+    return value
+
+
+def stagnation_rounds():
+    try:
+        value = int(os.getenv("EVIGROUND_STAGNATION_ROUNDS", "3"))
+    except ValueError:
+        raise ValueError("EVIGROUND_STAGNATION_ROUNDS must be a positive integer") from None
+    if value < 1:
+        raise ValueError("EVIGROUND_STAGNATION_ROUNDS must be a positive integer")
+    return value
+
+
 def dag_monitor_enabled():
     raw = os.getenv("EVIGROUND_DAG_MONITOR_ENABLED", "0").strip()
     if raw not in ("0", "1"):
@@ -95,6 +125,11 @@ def settings():
     }
     if policy["successful_tool_budget"]:
         policy["dag_monitor_repair_limit"] = dag_repair_limit()
+    decision_limit = max_decision_rounds()
+    if decision_limit is not None:
+        policy["max_decision_rounds"] = decision_limit
+    if paper_ablation_enabled():
+        policy.update(paper_ablation=True, stagnation_rounds=stagnation_rounds())
     if policy["policy_annealing_enabled"]:
         from eviground.grounding.annealing import SCHEDULE
 

@@ -60,7 +60,8 @@ class WorkflowTests(unittest.TestCase):
         restored = [dict(zip(table["columns"], row)) for row in table["rows"]]
         self.assertEqual(restored, measured["directed_pair_measurements"])
         for table in [compact["objects"], compact["observations"][0]["objects"]]:
-            self.assertEqual([dict(zip(table["columns"], row)) for row in table["rows"]], measured["objects"])
+            self.assertEqual([{**table.get("constants", {}), **dict(zip(table["columns"], row))}
+                              for row in table["rows"]], measured["objects"])
         self.assertEqual(state, original)
         self.assertLess(len(json.dumps(compact)), len(json.dumps(state)) * .75)
 
@@ -301,6 +302,11 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(result["predicted_id"], 1)
         initial = result["active_trace"]["react_initial_input"]
         self.assertEqual(next(o for o in initial["objects"] if o["id"] == 1)["proposal_detection_score"], .0001)
+        for row in initial["objects"]:
+            source = next((o for o in table["objects"] if o["bbox_id"] == row["id"]),
+                          {"category_hypotheses": []})
+            self.assertEqual([h["score"] for h in row["category_hypotheses"]],
+                             [h["score"] for h in source["category_hypotheses"]])
         self.assertIn(1, initial["allowed_target_ids"])
         self.assertEqual(result["api_calls"], 5)
         self.assertEqual(
@@ -345,6 +351,43 @@ class WorkflowTests(unittest.TestCase):
         self.assertTrue(record['cost']['online_latency_complete'])
         self.assertGreater(record['online_latency_s'], 0)
         self.assertIsNone(sample_recovery.get())
+
+    def test_final_schema_failure_uses_geometry_before_evaluation(self):
+        from eviground.evaluation.reporting import evaluate
+
+        self.prepare()
+        query = 'the chair farthest from the table'
+        description = parsed(anchors=['table'])
+        description['Relations'] = [dict(relation='farthest', target_category='chair',
+            anchor_category='table', phrase='farthest from the table')]
+        malformed = APIError('bad schema', diagnostic={'failure_kind': 'response_schema'})
+        real_read = Path.read_text
+
+        def read_without_labels(path, *args, **kwargs):
+            if path.name == 'objects_gt.json':
+                raise AssertionError('Inference read evaluation boxes')
+            return real_read(path, *args, **kwargs)
+
+        with (patch.dict(os.environ, {'EVIGROUND_PAPER_ABLATION': '1', 'EVIGROUND_MAX_DECISION_ROUNDS': '1'}),
+              patch.object(pipeline, 'parse_query', return_value=description),
+              patch.object(react, 'chat', side_effect=malformed) as chat,
+              patch.object(Path, 'read_text', read_without_labels)):
+            result = pipeline.run_query(self.scenes / 'synthetic', query, self.out)
+        chat.assert_called_once()
+        self.assertIsNone(result['predicted_id'])
+        self.assertEqual(result['abstention_reason'], 'invalid_model_response')
+        self.assertEqual(result['final_predicted_id'], 1)
+        self.assertEqual(result['fallback']['geometry_rule'], 'farthest')
+        record = json.loads((self.out / 'run.json').read_text())
+        self.assertEqual(record['calls'][-1]['api_diagnostic']['failure_kind'], 'response_schema')
+
+        for target in (1, 2):
+            row = evaluate(dict(query=query, target_id=target), self.out / 'prediction.json',
+                           self.out / 'console.log', 5)
+            self.assertEqual(row['final_predicted_id'], 1)
+            self.assertFalse(row['correct'])
+            self.assertEqual(row['correct_with_fallback'], target == 1)
+            self.assertEqual(summarize([row])['selective']['with_fallback']['correct'], int(target == 1))
 
     def test_progress_is_persisted_before_interruption_and_restarts_keep_cost(self):
         self.prepare()

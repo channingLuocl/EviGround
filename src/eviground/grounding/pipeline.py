@@ -162,10 +162,17 @@ def run_query(scene_dir, query, out, top_k=5, review_limit=3):
         begin_stage("parse_query")
         budget['call_stage'] = 'parse_query'
         save_progress()
+        # The paper's Top-1 variant changes matching, so the parser sees the same
+        # vocabulary without instance IDs in every condition.
+        if config["policy"].get("paper_ablation"):
+            scene_categories = sorted({hypothesis["category"] for obj in table["objects"]
+                                       for hypothesis in obj["top5"]})
+        else:
+            scene_categories = [name for o in objects for name in category_names(o)]
         parsed = parse_query(
             query,
             calls=calls,
-            scene_categories=[name for o in objects for name in category_names(o)],
+            scene_categories=scene_categories,
         )
         begin_stage("retrieve_objects")
         candidates = match_retrieval_categories(parsed["Target"], objects)
@@ -255,6 +262,10 @@ def run_query(scene_dir, query, out, top_k=5, review_limit=3):
             recovery_attempts=budget["attempts"],
         )
         record["parsed_query"] = parsed
+        from eviground.grounding.fallback import terminal_outcome
+
+        record['terminal_outcome'] = terminal_outcome(prediction, objects, candidates, parsed)
+        prediction.update(record['terminal_outcome'])
         begin_stage("save_results")
         write_json(out / "prediction.json", prediction)
         for name in ("pending_inference.json", "api_recovery.json"):
@@ -276,6 +287,9 @@ def run_query(scene_dir, query, out, top_k=5, review_limit=3):
             failure_call.update(error=str(exc), api_diagnostic=diagnostic)
             record["error_diagnostic"] = diagnostic
         record.update(error=str(exc), error_stage=stage, error_type=type(exc).__name__)
+        from eviground.grounding.fallback import failure_outcome
+
+        record['terminal_outcome'] = failure_outcome(stage, record.get('active_trace'))
         (out / "prediction.json").unlink(missing_ok=True)
         raise
     finally:
