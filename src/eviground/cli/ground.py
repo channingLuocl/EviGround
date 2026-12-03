@@ -28,7 +28,7 @@ def save_manifest(path, settings):
 
 
 def run_case(row, scene_root, output, top_k, review_limit):
-    from eviground.evaluation.reporting import evaluate
+    from eviground.evaluation.reporting import evaluate, score_prediction
     from eviground.evaluation.metrics import bbox_iou_3d
 
     table = top_k
@@ -44,6 +44,7 @@ def run_case(row, scene_root, output, top_k, review_limit):
             raise ValueError("Cached evaluation belongs to different inputs")
         return result
     prediction, log = (directory / "prediction.json", directory / "console.log")
+    gt_box = None
     try:
         if not prediction.exists():
             command = [
@@ -72,7 +73,8 @@ def run_case(row, scene_root, output, top_k, review_limit):
             o["bbox_id"]: o["bbox_3d"]
             for o in json.loads((scene_root / row["scene"] / "objects_gt.json").read_text())
         }
-        result = evaluate(row, prediction, log, table, gt_box=boxes[row["target_id"]])
+        gt_box = boxes[row["target_id"]]
+        result = evaluate(row, prediction, log, table, gt_box=gt_box)
         data = json.loads(prediction.read_text())
         if row.get("dataset") == "scanrefer":
             proposals = {
@@ -97,10 +99,21 @@ def run_case(row, scene_root, output, top_k, review_limit):
         run_path = directory / "run.json"
         run = json.loads(run_path.read_text()) if run_path.exists() else {}
         from eviground.grounding.recovery import actual_attempts
-        from eviground.grounding.settings import settings as policy_settings
+        from eviground.grounding.settings import force_final_prediction, settings as policy_settings
         from eviground.evaluation.reporting import trajectory_metrics
-        from eviground.grounding.fallback import failure_outcome
+        from eviground.grounding.fallback import failure_outcome, scene_inventory
 
+        scene_dir = scene_root / row["scene"]
+        force = force_final_prediction()
+        outcome = run.get("terminal_outcome") or failure_outcome(
+            run.get("error_stage"), run.get("active_trace"), force=force,
+            objects=scene_inventory(scene_dir) if force else ())
+        if gt_box is None and row.get("dataset") == "scanrefer" and outcome["fallback_id"] is not None:
+            try:
+                gt_box = next(o["bbox_3d"] for o in json.loads((scene_dir / "objects_gt.json").read_text())
+                              if o["bbox_id"] == row["target_id"])
+            except (OSError, ValueError, KeyError, TypeError, StopIteration):
+                pass
         result = {
             **row,
             "category_top_k": table,
@@ -111,14 +124,7 @@ def run_case(row, scene_root, output, top_k, review_limit):
             "cost": run.get("cost", {}),
             "error_stage": run.get("error_stage"),
             **trajectory_metrics(run.get("active_trace", {})),
-            "predicted_id": None,
-            "correct": False,
-            "iou_3d": 0.0,
-            **failure_outcome(run.get('error_stage'), run.get('active_trace')),
-            "fallback_used": False,
-            "fallback_correct": None,
-            "correct_with_fallback": False,
-            "iou_3d_with_fallback": 0.0,
+            **score_prediction(row, outcome, gt_box),
             "error": _redact(str(exc)),
             "log": str(log),
         }

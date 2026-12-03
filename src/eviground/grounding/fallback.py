@@ -5,8 +5,19 @@ import math
 from eviground.categories.retrieval import distance_pair_metrics, retrieval_category
 from eviground.grounding.bindings import matching_hypotheses
 from eviground.query.validation import size_conditions
+from eviground.rendering.renderer import load_objects
 
 POLICY = 'terminal-legal-pool-v2'
+FORCED_POLICY = 'terminal-scene-pool-v3'
+
+
+def scene_inventory(scene_dir):
+    # Only the predicted-instance inventory supplies IDs and geometry.
+    try:
+        objects = load_objects(scene_dir / 'scene_instances.json')
+    except (OSError, ValueError, TypeError, KeyError):
+        return []
+    return [{**item, 'target': 'object'} for item in objects]
 
 
 def geometry_prior(parsed, pool, objects):
@@ -75,10 +86,10 @@ def monitor_recovery(trace):
         reopen_request_steps=requests, recovery_events=events)
 
 
-def terminal_outcome(prediction, objects, candidates, parsed):
+def terminal_outcome(prediction, objects, candidates, parsed, *, force=False, failure=None):
     trace = prediction.get('active_trace', {})
     history = trace.get('dag_monitor_history', [])
-    plan = trace.get('dag_monitor_final_plan') or (history[-1]['plan'] if history else {})
+    plan = trace.get('dag_monitor_final_plan') or (history[-1].get('plan', {}) if history else {})
     nodes = plan.get('nodes', [])
     excluded = {i for n in nodes if n['status'] == 'completed' for i in n['excluded_target_ids']}
     pool = {o['bbox_id']: o for o in candidates if o['bbox_id'] not in excluded}
@@ -87,17 +98,23 @@ def terminal_outcome(prediction, objects, candidates, parsed):
         *trace.get('react_final_decision', {}).get('unresolved', []),
         *trace.get('final_evidence_state', {}).get('missing', []), *pending]))
     strict = prediction.get('predicted_id')
+    source = 'legal_category_pool'
+    if force and strict is None and not pool:
+        pool = {o['bbox_id']: o for o in candidates or objects}
+        source = 'pre_exclusion_pool' if candidates else 'scene_pool' if pool else 'no_scene_objects'
     proposals = [a['predicted_id'] for a in trace.get('react_actions', [])
         if a.get('action') == 'finish' and type(a.get('predicted_id')) is int
         and a['predicted_id'] in pool]
     proposal = proposals[-1] if proposals else None
-    if strict is not None:
+    if failure:
+        reason = failure
+    elif strict is not None:
         reason = None
     elif not objects:
         reason = 'frontend_empty'
     elif not candidates:
         reason = 'category_filter_empty'
-    elif not pool:
+    elif source == 'pre_exclusion_pool' or not pool:
         reason = 'all_candidates_excluded'
     elif trace.get('terminal_response_failure'):
         reason = 'invalid_model_response'
@@ -143,19 +160,23 @@ def terminal_outcome(prediction, objects, candidates, parsed):
             -len(unresolved), len(selected['evidence_ids']) if selected else 0],
         fallback_id=best['id'] if best else None,
         fallback_bbox_3d=pool[best['id']]['bbox_3d'] if best else None,
-        fallback=dict(policy=POLICY, reason=reason, source='legal_category_pool',
+        fallback=dict(policy=FORCED_POLICY if force else POLICY, reason=reason, source=source,
             monitor_verified=False, unverified_proposal_id=proposal,
             geometry_rule=geometry_rule,
             evidence_ids=best['evidence_ids'] if best else [],
             unresolved=unresolved, prior_only=bool(best and proposal is None
                 and not best['registered_condition_ids'] and not best['evidence_ids']),
             candidate_ids=sorted(pool), excluded_target_ids=sorted(excluded), ranking=ranking,
-            category_mapping_checked=True, category_filter_relaxed=False,
+            category_mapping_checked=True, category_filter_relaxed=source == 'scene_pool',
             **monitor_recovery(trace)))
 
 
-def failure_outcome(stage, trace=None):
-    return dict(abstention_reason='service_failure' if stage in ('parse_query', 'react_grounding',
-        'react_decision') else 'input_failure', autonomous_closed_loop=False,
-        final_predicted_id=None, final_bbox_3d=None, fallback_id=None, fallback_bbox_3d=None,
-        fallback=dict(policy=POLICY, monitor_verified=False, **monitor_recovery(trace or {})))
+def failure_outcome(stage, trace=None, *, force=False, objects=(), candidates=(), parsed=None):
+    reason = ('service_failure' if stage in ('parse_query', 'react_grounding', 'react_decision')
+              else 'input_failure')
+    if not force:
+        return dict(abstention_reason=reason, autonomous_closed_loop=False, final_predicted_id=None,
+                    final_bbox_3d=None, fallback_id=None, fallback_bbox_3d=None,
+                    fallback=dict(policy=POLICY, monitor_verified=False, **monitor_recovery(trace or {})))
+    return terminal_outcome({'active_trace': trace or {}}, objects, candidates, parsed or {},
+                            force=True, failure=reason)

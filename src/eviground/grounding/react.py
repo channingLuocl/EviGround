@@ -20,11 +20,11 @@ from eviground.api.response_schemas import (
 )
 from eviground.grounding.settings import (
     dag_monitor_enabled, dag_repair_limit, evidence_policy, settings,
-    policy_annealing_enabled, successful_tool_budget_enabled, decision_max_tokens,
+    policy_annealing_enabled, fixed_decision_priorities, successful_tool_budget_enabled, decision_max_tokens,
     dialogue_history_enabled, dag_wire_format, action_no_repeat_enabled,
     paper_ablation_enabled, max_decision_rounds, stagnation_rounds,
 )
-from eviground.grounding.annealing import policy_state
+from eviground.grounding.annealing import FIXED_GUIDANCE, policy_state
 from eviground.grounding.paper_decision import (
     FinishNeedsEvidence, condition_requirements, condition_check_schema, update_condition_checks,
     verify_remaining_candidate, monitor_progress,
@@ -843,6 +843,9 @@ def ground(query, parsed, objects, candidates, xyz, rgb, ids, out, calls, trace,
                 + guidance["guidance"] + " " + guidance["correction_policy"])
             if paper and compact:
                 round_instructions += "\n" + guidance["guidance"] + " " + guidance["correction_policy"]
+        elif paper and monitor is not None and not finish_only and fixed_decision_priorities():
+            round_instructions += "\n" + FIXED_GUIDANCE
+            trace.setdefault("fixed_guidance_rounds", []).append(step + 1)
         action_schema = json.loads(json.dumps(schema))
         if compact and monitor is not None:
             if delta_wire and monitor.plan is not None:

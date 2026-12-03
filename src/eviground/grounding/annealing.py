@@ -14,6 +14,14 @@ GUIDANCE = (
     "acquisition on critical gaps that could change the choice; avoid unrelated expansion and "
     "repeated views. Choose the next action using these priorities and the evidence already available."
 )
+FIXED_GUIDANCE = GUIDANCE.format(exploration_weight=0.5, verification_weight=0.5).replace(
+    "As verification priority increases, concentrate further ", "Concentrate further "
+) + (
+    " Critical counterevidence permits rebinding and reconsidering excluded candidates. "
+    "Finish early when the evidence checks pass. If an essential gap remains, "
+    "use inspect or measure to distinguish the remaining candidates."
+)
+
 DEADLINE_GUIDANCE = (
     "No further evidence actions are allowed. Verify the retained evidence and finish. "
     "Return null if it cannot support a valid target; do not fabricate evidence or exclusions."

@@ -23,6 +23,32 @@ def trajectory_metrics(trace):
     }
 
 
+def score_prediction(row, data, gt_box):
+    scanrefer = row.get("dataset") == "scanrefer"
+    strict = data.get("predicted_id")
+    fallback = data.get("fallback_id")
+    fallback_used = strict is None and fallback is not None
+    iou = bbox_iou_3d(data["bbox_3d"], gt_box) if data.get("bbox_3d") and gt_box is not None else 0.0
+    fallback_iou = (bbox_iou_3d(data["fallback_bbox_3d"], gt_box)
+                    if fallback_used and data.get("fallback_bbox_3d") and gt_box is not None else 0.0)
+    correct = strict is not None and (iou >= .25 if scanrefer else strict == row["target_id"])
+    fallback_correct = fallback_used and (fallback_iou >= .25 if scanrefer else fallback == row["target_id"])
+    return {
+        "predicted_id": strict,
+        "final_predicted_id": fallback if fallback_used else strict,
+        "correct": correct,
+        **{key: data.get(key) for key in ("fallback_id", "fallback_bbox_3d", "fallback",
+            "abstention_reason", "autonomous_closed_loop", "evidence_sufficiency")},
+        "fallback_used": fallback_used,
+        "fallback_iou_3d": fallback_iou if fallback_used else None,
+        "fallback_correct": fallback_correct if fallback_used else None,
+        "correct_with_fallback": correct or fallback_correct,
+        "iou_3d_with_fallback": fallback_iou if fallback_used else iou,
+        "evaluation_metric": "iou25" if scanrefer else "instance_id",
+        "iou_3d": iou,
+    }
+
+
 def evaluate(row, prediction, log, top_k, gt_box=None):
     data = json.loads(prediction.read_text())
     run_path = prediction.parent / 'run.json'
@@ -35,31 +61,12 @@ def evaluate(row, prediction, log, top_k, gt_box=None):
     ):
         raise ValueError(f"Prediction provenance mismatch: {prediction}")
     trace = data.get("active_trace", {})
-    scanrefer = row.get("dataset") == "scanrefer"
-    if scanrefer and gt_box is None:
+    if row.get("dataset") == "scanrefer" and gt_box is None:
         raise ValueError("ScanRefer evaluation requires the independent target GT box")
-    iou = bbox_iou_3d(data["bbox_3d"], gt_box) if data.get("bbox_3d") and gt_box is not None else 0.0
-    answered = data.get("predicted_id") is not None
-    correct = answered and (iou >= 0.25 if scanrefer else data['predicted_id'] == row['target_id'])
-    fallback_used = not answered and data.get('fallback_id') is not None
-    fallback_iou = (bbox_iou_3d(data['fallback_bbox_3d'], gt_box)
-                    if fallback_used and data.get('fallback_bbox_3d') and gt_box is not None else 0.0)
-    fallback_correct = (fallback_iou >= 0.25 if scanrefer else data.get('fallback_id') == row['target_id'])
     return {
         **row,
         "category_top_k": top_k,
-        "predicted_id": data.get("predicted_id"),
-        "final_predicted_id": data.get("predicted_id") if answered else data.get("fallback_id"),
-        "correct": correct,
-        **{key: data.get(key) for key in ('fallback_id', 'fallback_bbox_3d', 'fallback',
-            'abstention_reason', 'autonomous_closed_loop', 'evidence_sufficiency')},
-        "fallback_used": fallback_used,
-        "fallback_iou_3d": fallback_iou if fallback_used else None,
-        "fallback_correct": fallback_correct if fallback_used else None,
-        "correct_with_fallback": correct if answered else fallback_used and fallback_correct,
-        "iou_3d_with_fallback": iou if answered else fallback_iou,
-        "evaluation_metric": "iou25" if scanrefer else "instance_id",
-        "iou_3d": iou,
+        **score_prediction(row, data, gt_box),
         "decision_status": data.get("decision_status"),
         "api_calls": data.get("api_calls", 0),
         "api_attempts": data.get("api_attempts", 0),

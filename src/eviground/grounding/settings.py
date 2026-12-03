@@ -10,6 +10,14 @@ def action_no_repeat_enabled():
     return raw == "1"
 
 
+def force_final_prediction():
+    return os.getenv("EVIGROUND_FORCE_FINAL_PREDICTION", "0") == "1"
+
+
+def fixed_decision_priorities():
+    return os.getenv("EVIGROUND_FIXED_DECISION_PRIORITIES", "0") == "1"
+
+
 def policy_annealing_enabled():
     raw = os.getenv("EVIGROUND_POLICY_ANNEALING_ENABLED", "0").strip()
     if raw not in ("0", "1"):
@@ -130,6 +138,10 @@ def settings():
         policy["max_decision_rounds"] = decision_limit
     if paper_ablation_enabled():
         policy.update(paper_ablation=True, stagnation_rounds=stagnation_rounds())
+    if force_final_prediction():
+        policy["force_final_prediction"] = True
+    if fixed_decision_priorities():
+        policy["fixed_decision_priorities"] = {"exploration": 0.5, "verification": 0.5}
     if policy["policy_annealing_enabled"]:
         from eviground.grounding.annealing import SCHEDULE
 

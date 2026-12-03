@@ -9,8 +9,10 @@ from eviground.evaluation.run_storage import write_json
 
 
 def answered(row, fallback=False):
-    return not row.get('error') and (row.get('predicted_id') is not None or
-        (fallback and row.get('fallback_id') is not None))
+    error = row.get('error')
+    strict = not error and row.get('predicted_id') is not None
+    accepted_fallback = (not error or (row.get('fallback') or {}).get('policy') == 'terminal-scene-pool-v3')
+    return strict or (fallback and accepted_fallback and row.get('fallback_id') is not None)
 
 
 def correct(row, fallback=False):
@@ -90,7 +92,7 @@ def export_selective(output, rows, total):
     curves = {name: coverage_curve(rows, total, fallback=use)
               for name, use in (('strict', False), ('with_fallback', True))}
     write_json(output / 'selective_summary.json', dict(summary=summary, curves=curves))
-    fields = ('csv_row', 'scene', 'dataset', 'predicted_id', 'correct', 'fallback_id',
+    fields = ('csv_row', 'scene', 'dataset', 'predicted_id', 'final_predicted_id', 'correct', 'fallback_id',
               'iou_3d', 'fallback_iou_3d', 'fallback_correct', 'correct_with_fallback', 'abstention_reason',
               'autonomous_closed_loop', 'evidence_sufficiency', 'fallback', 'error')
     write_json(output / 'selective_samples.json', dict(rows=[{k: r.get(k) for k in fields} for r in rows]))

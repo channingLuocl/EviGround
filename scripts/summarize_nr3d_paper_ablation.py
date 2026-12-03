@@ -103,7 +103,7 @@ def audit_run(directory, name, protocol, selection, selection_hash, reference):
         expected = not row.get("error") and row["predicted_id"] is not None and row["predicted_id"] == row["target_id"]
         require(row["correct"] == expected, f"{name}/q{key:05d}: invalid score")
         if "correct_with_fallback" in row:
-            used = not row.get("error") and row["predicted_id"] is None and row.get("fallback_id") is not None
+            used = row["predicted_id"] is None and row.get("fallback_id") is not None
             final = row["fallback_id"] if used else row["predicted_id"]
             require(row.get("fallback_used") is used and row.get("final_predicted_id") == final
                     and row["correct_with_fallback"] is (expected or (used and final == row["target_id"]))
@@ -130,9 +130,16 @@ def audit_trace(case, row, manifest, limit):
                 f"{ident}: inconsistent candidate coverage")
         if "correct_with_fallback" in row:
             fallback_id = prediction.get("fallback_id")
+            fallback = prediction.get("fallback") or {}
+            allowed = prediction["category_target_ids"]
+            if fallback.get("category_filter_relaxed"):
+                from eviground.grounding.fallback import scene_inventory
+
+                allowed = [item["bbox_id"] for item in
+                           scene_inventory(Path(manifest["scene_root"]) / row["scene"])]
             require(fallback_id == row.get("fallback_id")
                     and prediction.get("final_predicted_id") == row.get("final_predicted_id")
-                    and (fallback_id is None or fallback_id in prediction["category_target_ids"]),
+                    and (fallback_id is None or fallback_id in allowed),
                     f"{ident}: inconsistent fallback prediction")
 
     run_file = case / "run.json"

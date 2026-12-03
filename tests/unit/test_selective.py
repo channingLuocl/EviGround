@@ -11,15 +11,16 @@ from eviground.evaluation.runtime import summarize_runtime
 
 
 class SelectiveTests(unittest.TestCase):
-    def test_fallback_never_replaces_incorrect_strict_answer_or_technical_error(self):
+    def test_fallback_resolves_technical_failure_but_preserves_incorrect_strict_answer(self):
         rows = [dict(predicted_id=1, correct=False, fallback_id=2, fallback_correct=True),
                 dict(predicted_id=None, correct=False, fallback_id=2, fallback_correct=True),
-                dict(predicted_id=None, correct=False, fallback_id=2, fallback_correct=True, error='OOM')]
+                dict(predicted_id=None, correct=False, fallback_id=2, fallback_correct=True, error='OOM',
+                     fallback=dict(policy='terminal-scene-pool-v3'))]
         value = selective_summary(rows, 5)
         self.assertEqual(value['strict']['accuracy'], 0)
-        self.assertEqual(value['with_fallback']['accuracy'], .2)
-        self.assertEqual(value['with_fallback']['coverage'], .4)
-        self.assertEqual(value['fallback']['used'], 1)
+        self.assertEqual(value['with_fallback']['accuracy'], .4)
+        self.assertEqual(value['with_fallback']['coverage'], .6)
+        self.assertEqual(value['fallback']['used'], 2)
         self.assertEqual(sum(v['count'] for v in value['refusal_causes'].values()), 2)
 
     def test_scanrefer_fallback_uses_geometry_in_independent_evaluator(self):

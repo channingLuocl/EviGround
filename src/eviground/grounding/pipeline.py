@@ -16,7 +16,7 @@ from eviground.evaluation.run_storage import ensure_run_writable, write_json
 from eviground.categories.retrieval import match_retrieval_categories
 from eviground.grounding.bindings import generic_target_pool
 from eviground.grounding.react import ground
-from eviground.grounding.settings import settings
+from eviground.grounding.settings import force_final_prediction, settings
 from eviground.grounding.recovery import (
     sample_recovery,
     input_identity,
@@ -92,6 +92,8 @@ def run_query(scene_dir, query, out, top_k=5, review_limit=3):
         write_json(out / 'run.json', _redact(record, limit=None))
 
     sample_recovery.get()['save_progress'] = save_progress
+    force = force_final_prediction()
+    objects, geometry_objects, candidates, parsed = [], [], [], {}
     try:
         save_progress()
         record['api_config'] = api_config_summary()
@@ -264,7 +266,8 @@ def run_query(scene_dir, query, out, top_k=5, review_limit=3):
         record["parsed_query"] = parsed
         from eviground.grounding.fallback import terminal_outcome
 
-        record['terminal_outcome'] = terminal_outcome(prediction, objects, candidates, parsed)
+        record['terminal_outcome'] = terminal_outcome(
+            prediction, geometry_objects if force else objects, candidates, parsed, force=force)
         prediction.update(record['terminal_outcome'])
         begin_stage("save_results")
         write_json(out / "prediction.json", prediction)
@@ -287,9 +290,12 @@ def run_query(scene_dir, query, out, top_k=5, review_limit=3):
             failure_call.update(error=str(exc), api_diagnostic=diagnostic)
             record["error_diagnostic"] = diagnostic
         record.update(error=str(exc), error_stage=stage, error_type=type(exc).__name__)
-        from eviground.grounding.fallback import failure_outcome
+        from eviground.grounding.fallback import failure_outcome, scene_inventory
 
-        record['terminal_outcome'] = failure_outcome(stage, record.get('active_trace'))
+        record['terminal_outcome'] = failure_outcome(
+            stage, record.get('active_trace'), force=force,
+            objects=(geometry_objects or objects or scene_inventory(scene_dir)) if force else (),
+            candidates=candidates, parsed=parsed)
         (out / "prediction.json").unlink(missing_ok=True)
         raise
     finally:

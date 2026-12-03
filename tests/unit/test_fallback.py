@@ -12,13 +12,12 @@ class FallbackTests(unittest.TestCase):
             category_hypotheses=[dict(category='chair', rank=1)]) for i in (17, 23)]
         self.parsed = dict(Target=['chair'])
 
-    def result(self, prediction, candidates=None):
+    def result(self, prediction, candidates=None, *, force=False):
         original = deepcopy((prediction, self.objects, self.parsed))
         outcome = terminal_outcome(prediction, self.objects,
-                                  self.objects if candidates is None else candidates, self.parsed)
+                                  self.objects if candidates is None else candidates, self.parsed, force=force)
         self.assertEqual((prediction, self.objects, self.parsed), original)
         self.assertFalse(outcome['fallback']['monitor_verified'])
-        self.assertFalse(outcome['fallback']['category_filter_relaxed'])
         return outcome
 
     def test_strict_answer_is_not_overwritten(self):
@@ -68,10 +67,12 @@ class FallbackTests(unittest.TestCase):
         self.assertEqual(outcome['fallback']['evidence_ids'], [])
         self.assertFalse(outcome['autonomous_closed_loop'])
 
-    def test_empty_category_pool_does_not_add_instances(self):
-        outcome = self.result(dict(predicted_id=None), [])
+    def test_empty_category_pool_selects_a_real_scene_object(self):
+        self.assertIsNone(self.result(dict(predicted_id=None), [])['final_predicted_id'])
+        outcome = self.result(dict(predicted_id=None), [], force=True)
         self.assertEqual(outcome['abstention_reason'], 'category_filter_empty')
-        self.assertIsNone(outcome['fallback_id'])
+        self.assertEqual(outcome['final_predicted_id'], 17)
+        self.assertTrue(outcome['fallback']['category_filter_relaxed'])
 
     def test_empty_frontend_and_technical_failures_do_not_invent_objects(self):
         outcome = terminal_outcome(dict(predicted_id=None), [], [], self.parsed)
@@ -80,10 +81,11 @@ class FallbackTests(unittest.TestCase):
         self.assertEqual(failure_outcome('load_categories')['abstention_reason'], 'input_failure')
         self.assertEqual(failure_outcome('react_decision')['abstention_reason'], 'service_failure')
 
-    def test_technical_failure_retains_recovery_history_without_selecting_object(self):
+    def test_technical_failure_selects_scene_object_and_retains_recovery_history(self):
         trace = dict(dag_monitor_history=[dict(reactivated_target_ids=[23])])
-        outcome = failure_outcome('react_decision', trace)
-        self.assertIsNone(outcome['fallback_id'])
+        outcome = failure_outcome('react_decision', trace, objects=self.objects, force=True)
+        self.assertEqual(outcome['final_predicted_id'], 17)
+        self.assertEqual(outcome['abstention_reason'], 'service_failure')
         self.assertTrue(outcome['fallback']['recovery_attempted'])
         self.assertTrue(outcome['fallback']['recovery_succeeded'])
 
@@ -112,7 +114,11 @@ class FallbackTests(unittest.TestCase):
             dict(action='finish', predicted_id=23)])
         outcome = self.result(dict(predicted_id=None, active_trace=trace))
         self.assertEqual(outcome['abstention_reason'], 'all_candidates_excluded')
-        self.assertIsNone(outcome['fallback_id'])
+        self.assertIsNone(outcome['final_predicted_id'])
+        outcome = self.result(dict(predicted_id=None, active_trace=trace), force=True)
+        self.assertEqual(outcome['final_predicted_id'], 23)
+        self.assertEqual(outcome['fallback']['source'], 'pre_exclusion_pool')
+        self.assertFalse(outcome['fallback']['category_filter_relaxed'])
 
     def test_unverified_nonempty_proposal_is_separate_from_completed_protocol(self):
         trace = dict(dag_monitor_final_plan=self.plan(), react_actions=[dict(action='finish', predicted_id=23)])
