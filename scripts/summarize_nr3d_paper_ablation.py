@@ -37,7 +37,8 @@ def observed(values, total):
 def same_settings(manifest):
     policy = {k: v for k, v in manifest["policy"].items()
               if k not in {"evidence_tools", "dag_monitor_enabled",
-                           "policy_annealing_enabled", "policy_annealing_schedule"}}
+                           "policy_annealing_enabled", "policy_annealing_schedule",
+                           "policy_mode", "state_coverage"}}
     api = {k: v for k, v in manifest["api"].items() if k != "api_slot_dir"}
     categories = manifest["categories"]
     return (manifest["models"], manifest["scene_root"], manifest["query_syntax"],
@@ -70,6 +71,7 @@ def audit_manifest(manifest, name, protocol, selection, selection_hash, referenc
             and policy["evidence_tools"] == evidence_tools
             and policy["dag_monitor_enabled"] == bool(variant["monitor"])
             and policy["policy_annealing_enabled"] == bool(variant["annealing"])
+            and policy.get("policy_mode") == variant.get("policy_mode")
             and manifest["categories"]["gate"]["top_k"] == variant["top_k"],
             f"{name}: variant switches or shared budget mismatch")
     if reference is not None:
@@ -248,7 +250,7 @@ def error_breakdown(rows):
 
 def inputs(study):
     protocol = read(study / "protocol.json")
-    require(set(protocol["conditions"]) == {f"E{i}" for i in range(6)}, "Expected E0–E5")
+    require(set(protocol["conditions"]) - {"ST"} == {f"E{i}" for i in range(6)}, "Expected E0–E5 with optional ST")
     full, subset = study / "nr3d_val.json", study / "nr3d_subset_1500.json"
     full_hash, subset_hash = sha256(full), sha256(subset)
     require(full_hash == protocol["full_manifest_sha256"] and subset_hash == protocol["subset_sha256"],
@@ -282,7 +284,12 @@ def summarize(study):
     cohorts = {"E1": set(), "E2": set()}
     parsed_e0 = set()
     reference = None
-    for name in (f"E{i}" for i in range(6)):
+    conditions = [f"E{i}" for i in range(6)]
+    state_results = study / "runs/ST/results.json"
+    if ("ST" in protocol["conditions"] and state_results.is_file()
+            and read(state_results)["summary"]["complete"]):
+        conditions.append("ST")
+    for name in conditions:
         folder = main_run if name == "E0" else study / "runs" / name
         manifest, all_records = audit_run(folder, name, protocol, full_rows if name == "E0" else subset_rows,
                                           protocol["full_manifest_sha256" if name == "E0" else "subset_sha256"],

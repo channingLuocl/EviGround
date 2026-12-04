@@ -20,7 +20,7 @@ from eviground.api.response_schemas import (
 )
 from eviground.grounding.settings import (
     dag_monitor_enabled, dag_repair_limit, evidence_policy, settings,
-    policy_annealing_enabled, successful_tool_budget_enabled, decision_max_tokens,
+    policy_mode, successful_tool_budget_enabled, decision_max_tokens,
     dialogue_history_enabled, dag_wire_format, action_no_repeat_enabled,
     paper_ablation_enabled, max_decision_rounds, stagnation_rounds,
 )
@@ -488,7 +488,7 @@ def constrained_initial_monitor_schema(schema):
     return {"anyOf": choices}, definitions
 
 
-def constrained_action_schema(schema, available, pending_node_ids=()):
+def constrained_action_schema(schema, available, pending_node_ids=(), allowed_focus_ids=None):
     """Make action-specific field requirements executable for small models."""
     variants = []
     monitor = schema["properties"].get("monitor")
@@ -556,6 +556,11 @@ def constrained_action_schema(schema, available, pending_node_ids=()):
                 p["unresolved"]["maxItems"] = 0
         else:
             p["focus_ids"]["minItems"] = 1
+            if allowed_focus_ids is not None:
+                p["focus_ids"]["items"]["enum"] = list(allowed_focus_ids)
+                if action == "measure":
+                    for group in p["frame"]["anyOf"][0]["properties"].values():
+                        group["items"]["enum"] = list(allowed_focus_ids)
             p["predicted_id"] = {"type": "null"}
             p["evidence"]["maxItems"] = 0
             if action == "inspect":
@@ -569,6 +574,27 @@ def constrained_action_schema(schema, available, pending_node_ids=()):
     if monitor is not None:
         result["$defs"] = {**definitions, **shared}
     return result
+
+
+def state_policy_rejection(action, step, mode, available, focus_ids):
+    """Describe violations of the state mask independently of other schema errors."""
+    if not isinstance(action, dict) or not isinstance(action.get("action"), str):
+        return None
+    name = action["action"]
+    blocked = {"step": step, "mode": mode, "action": name}
+    if name not in available:
+        return {**blocked, "reason": "action_not_allowed"}
+    if focus_ids is None or name == "finish":
+        return None
+    frame = action.get("frame")
+    groups = [action.get("focus_ids")]
+    if name == "measure" and isinstance(frame, dict):
+        groups.extend(frame.get(k) for k in ("origin_ids", "facing_ids"))
+    outside = sorted({oid for group in groups if isinstance(group, list)
+                      for oid in group if type(oid) is int and oid not in focus_ids})
+    if outside:
+        return {**blocked, "reason": "object_not_allowed", "object_ids": outside}
+    return None
 
 
 def ground(query, parsed, objects, candidates, xyz, rgb, ids, out, calls, trace, limit):
@@ -752,7 +778,15 @@ def ground(query, parsed, objects, candidates, xyz, rgb, ids, out, calls, trace,
         trace.update(policy="model-revised task DAG with monitored dependencies and reversible exclusions",
                      interface="multimodal_react_dag_monitor", dag_monitor_history=monitor.history)
     successful_budget = successful_tool_budget_enabled()
-    annealing = policy_annealing_enabled()
+    mode = policy_mode()
+    annealing = mode == "linear"
+    state_policy = mode == "state"
+    trace["policy_mode"] = mode
+    if state_policy:
+        from eviground.grounding import state_policy as policy_rules
+
+        trace.update(state_policy_history=[], blocked_requests=[],
+                     mode_counts=dict.fromkeys(policy_rules.MODES, 0))
     repair_limit = dag_repair_limit() if successful_budget else 0
     decision_limit = shared_limit or (limit if successful_budget else tool_limit) + repair_limit + 1
     trace["policy_annealing_enabled"] = annealing
@@ -843,6 +877,26 @@ def ground(query, parsed, objects, candidates, xyz, rgb, ids, out, calls, trace,
                 + guidance["guidance"] + " " + guidance["correction_policy"])
             if paper and compact:
                 round_instructions += "\n" + guidance["guidance"] + " " + guidance["correction_policy"]
+        elif state_policy:
+            feature_state = state
+            if policy["category_inspection_required"]:
+                alternative_ids = {oid for oid in state.get("active_target_ids", allowed)
+                                   if best_ranks.get(oid) in (2, 3, 4, 5)}
+                feature_state = {**state, "required_inspection_ids":
+                                 sorted((required_inspections | alternative_ids) - inspected)}
+            feats = policy_rules.features(feature_state, monitor, step, decision_limit,
+                                          0 if finish_only else remaining_tools, stagnant if paper else 0)
+            mode_name, trigger = policy_rules.choose(feats)
+            trace["state_policy_history"].append({"step": step, "mode": mode_name, "trigger": trigger, **feats})
+            trace["mode_counts"][mode_name] += 1
+            state["state_policy"] = {"mode": mode_name, "trigger": trigger}
+            focus_ids = policy_rules.allowed_focus_ids(mode_name, state)
+            allowed_here = policy_rules.allowed_actions(mode_name, available)
+            finish_only = finish_only or allowed_here == ["finish"] or focus_ids == []
+            if finish_only:
+                allowed_here = ["finish"]
+            round_instructions += policy_rules.guidance(mode_name)
+            round_instructions += "\nAvailable actions this round: " + ", ".join(allowed_here) + "."
         action_schema = json.loads(json.dumps(schema))
         if compact and monitor is not None:
             if delta_wire and monitor.plan is not None:
@@ -864,15 +918,16 @@ def ground(query, parsed, objects, candidates, xyz, rgb, ids, out, calls, trace,
             action_schema["properties"]["action"] = enum("finish")
             if paper and not annealing:
                 round_instructions += "\nVerify using existing evidence and return finish. Return null if any essential condition remains unverified."
-        if compact:
+        if compact or state_policy:
             action_schema = constrained_action_schema(
-                action_schema, ["finish"] if finish_only else available,
+                action_schema, allowed_here if state_policy else ["finish"] if finish_only else available,
                 pending_node_ids=[n["id"] for n in monitor.plan["nodes"] if n["status"] == "pending"]
                 if delta_wire and monitor is not None and monitor.plan is not None else (),
+                allowed_focus_ids=focus_ids if state_policy else None,
             )
         if no_repeat:
             action_schema = exclude_acquired_actions(
-                action_schema, state["unavailable_evidence_actions"], known, available,
+                action_schema, state["unavailable_evidence_actions"], known, allowed_here if state_policy else available,
                 invalid_focus_groups=[list(ids) for ids in sorted(invalid_focus_groups)])
         call = {
             "stage": "react_decision",
@@ -898,6 +953,8 @@ def ground(query, parsed, objects, candidates, xyz, rgb, ids, out, calls, trace,
                 "supporting_evidence_objects", "supporting_evidence_ids",
                 "discarded_exclusions", "required_inspection_ids", "remaining_tool_calls",
                 "remaining_plan_repairs", "policy_annealing") if key in model_state}
+            if state_policy:
+                feedback["state_policy"] = model_state.pop("state_policy")
             if (any(isinstance(value, dict) and set(value) == {"same_as"}
                     for observation in feedback["observations"] for value in observation.values()) or
                     any(isinstance(value, dict) and set(value) == {"same_as_view"}
@@ -956,6 +1013,11 @@ def ground(query, parsed, objects, candidates, xyz, rgb, ids, out, calls, trace,
             if (diagnostic.get("failure_kind") != "response_schema"
                     and diagnostic.get("stage") != "response_json_parse"):
                 raise
+            if state_policy and diagnostic.get("stage") == "response_schema_validate":
+                blocked = state_policy_rejection(getattr(exc.__cause__, "instance", None),
+                                                 step, mode_name, allowed_here, focus_ids)
+                if blocked is not None:
+                    trace["blocked_requests"].append(blocked)
             if paper:
                 trace["paper_finish_checks_assessable"] = False
             call.update(error=str(exc), api_diagnostic=diagnostic, usage=diagnostic.get("usage"))
@@ -988,6 +1050,22 @@ def ground(query, parsed, objects, candidates, xyz, rgb, ids, out, calls, trace,
             raise ValueError("ReAct action response is incomplete")
         action = parse_json_object(response["_content"])
         actions.append(action)
+        if state_policy:
+            blocked = state_policy_rejection(action, step, mode_name, allowed_here, focus_ids)
+            if blocked is not None:
+                trace["blocked_requests"].append(blocked)
+                error = f"State policy {mode_name} rejected {action['action']}: {blocked['reason']}"
+                observation = {"tool": "state_policy_check", "error": error, "no_evidence_acquired": True}
+                observations.append(observation)
+                trace["steps"].append({"action": action, "observation": observation})
+                repair_failures += 1
+                if finish_only or (not paper and successful_budget and repair_failures > repair_limit):
+                    decision = {"predicted_id": None, "reason": error, "evidence": [], "unresolved": [error]}
+                    termination_reason = ("stagnation" if forced_stall else
+                                          "budget_exhausted" if remaining_tools == 0 or last_decision
+                                          else "repair_exhausted")
+                    break
+                continue
         if action.get("action") not in available:
             raise ValueError("ReAct returned an unavailable action")
         finish_check = None

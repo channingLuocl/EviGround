@@ -4,6 +4,8 @@
 > 工作树：`/Users/luocl/Desktop/EviGround-stp`（独立 worktree，原工作区 `codex/reproduce-seeground-scanrefer` 及其未提交修改不受影响）
 > 回滚：`git worktree remove /Users/luocl/Desktop/EviGround-stp`（分支保留）
 
+下文的 E2 指关闭退火的对照组。冻结的 Nr3D runner 将该组编号为 `E4`，其中 `E2` 指关闭测量。runner 沿用冻结编号。
+
 ## 1. 目标、非目标与硬约束
 
 **目标**：用“证据状态触发”替代线性 λ_t，回答审稿人“权重只写在提示词里、无法证明影响动作”的质疑。
@@ -15,7 +17,7 @@
 1. E2（`EVIGROUND_POLICY_ANNEALING_ENABLED=0`）的 **system prompt、user state、action schema、可用动作集**必须与 master 逐字节一致；
 2. 任何新逻辑只能出现在 `if mode == "state":` 分支内，不得改动 `if annealing:` 与 `if paper and not annealing:` 的现有行；
 3. 所有新增函数参数默认值必须是 `None`/`False`，不改变现有调用点的行为；
-4. 新增 trace 字段可以（trace 不进 prompt），新增 `state` 字段不行（state 会进 prompt）。
+4. 新增 trace 字段可以（trace 不进 prompt）。只有 `state` 模式可以在发送给模型的状态中加入策略字段。
 
 ## 2. 兼容层：三模式开关
 
@@ -63,11 +65,13 @@ def policy_mode():
 |---|---|---|---|
 | 1 | `conflict` | `REVISE` | 允许重开节点、恢复候选、重核依赖条件；允许 `finish` |
 | 2 | `n_active == 1 and coverage == 1 and top1_inspected` | `FINISH` | 仅 `finish` |
-| 3 | `n_active <= 2 or n_ready > 0` | `VERIFY` | 只允许针对 active 目标与未决条件的 `inspect`/`measure`；禁止探索新对象 |
+| 3 | `n_active <= 2 or n_ready > 0` | `VERIFY` | 取证限于 active 目标、未决条件及其依赖的相关对象；可提交 `finish` 交由现有 Monitor 核验 |
 | 4 | `n_active > 2 and coverage < γ` | `EXPLORE` | 全开 |
 | 5 | `stagnant >= k or remaining_tools == 0` | `FINALIZE` | 仅 `finish`，返回 null 允许 |
 
 默认：`VERIFY`（不确定时偏向核验）。
+
+每轮仍受现有预算和停滞守卫约束。守卫触发时，schema 和运行时只接受 `finish`，即使本轮命中更高优先级的状态规则。
 
 阈值：`γ = EVIGROUND_STATE_COVERAGE`（默认 0.6）、`k = EVIGROUND_STAGNATION_ROUNDS`（现有，3）；`T` 仍由 `EVIGROUND_MAX_DECISION_ROUNDS` 控制（现有，19）。
 
@@ -122,7 +126,7 @@ elif state_policy:
 `trace` 新增：
 
 - `policy_mode`、`state_policy_history`（step/mode/trigger/features）；
-- `blocked_requests`（被掩码拒绝的动作）；
+- `blocked_requests`（已返回且被 state 掩码拒绝的动作，包括越界的 `focus_ids` 和测量 `frame` 对象）；
 - `mode_counts`（各模式出现次数）。
 
 这些字段只写 trace，不写 `state`/`model_state`。
@@ -139,7 +143,7 @@ elif state_policy:
 
 ## 7. 脚本与配置
 
-`scripts/run_nr3d_paper_ablation.py` 的 `CONDITIONS` 增加：
+`scripts/run_nr3d_paper_ablation.py` 的 `CONDITIONS` 增加 `ST`，用 `--condition ST` 单独选择。新增组合使用新的研究目录，以保留原实验冻结的文件。
 
 ```python
 "ST": {"name": "state-triggered policy", "annealing": False, "monitor": True,
@@ -149,7 +153,12 @@ elif state_policy:
 
 `env.update` 中增加 `"EVIGROUND_POLICY_MODE": variant.get("policy_mode", "auto")`；现有 E0–E3 的 `annealing` 字段不变，`auto` 会映射为 `linear`/`off`。
 
-新增 `scripts/run_state_policy_smoke.py`：20 条查询，输出请求指纹，供 Gate B/C 使用。
+`scripts/run_state_policy_smoke.py` 抽取相同的 20 条查询，运行 `fe71594` 关闭退火、当前关闭退火、当前线性退火和 ST，输出每轮请求指纹及 `gate_report.json`。输出目录可用 `--prepare-only` 先检查数据和配置，不调用模型。实际推理读取 `EVIGROUND_API_KEY`，未设置时交互输入。
+
+```bash
+python scripts/run_state_policy_smoke.py --scenes "$SCENES" --predictions "$EXPORT" \
+  --output "$SMOKE_OUTPUT" --model "$MODEL" --base-url "$BASE_URL" --prepare-only
+```
 
 ## 8. 实验矩阵与判定
 

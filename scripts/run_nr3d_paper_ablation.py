@@ -27,6 +27,7 @@ CONDITIONS = {
     "E3": dict(COMPLETE, name="Plain ReAct without Monitor or task DAG", monitor=0),
     "E4": dict(COMPLETE, name="Without policy annealing", annealing=0),
     "E5": dict(COMPLETE, name="Top-1 category coverage", top_k=1, guard=0),
+    "ST": dict(COMPLETE, name="State-triggered policy", annealing=0, policy_mode="state"),
 }
 
 
@@ -127,14 +128,10 @@ def reuse_main_run(study, main_run):
     return protocol, subset, manifest
 
 
-def run_group(args, group, key, reference=None):
-    variant = CONDITIONS[group]
-    output = args.study / ("pilot" if args.pilot else "runs") / group
-    manifest_name = ("pilot.json" if args.pilot else
-                     "nr3d_val.json" if group == "E0" else "nr3d_subset_1500.json")
+def condition_environment(args, variant, key, source):
     env = {k: v for k, v in os.environ.items() if not k.startswith(("EVIGROUND_", "SEEGROUND_"))}
     env.update({
-        "PYTHONPATH": str(args.study / "source"), "PYTHONDONTWRITEBYTECODE": "1",
+        "PYTHONPATH": str(source), "PYTHONDONTWRITEBYTECODE": "1",
         "PYTHON_DOTENV_DISABLED": "1", "EVIGROUND_API_PROVIDER": "openai",
         "EVIGROUND_MODEL": args.model, "EVIGROUND_BASE_URL": args.base_url, "EVIGROUND_API_KEY": key,
         "EVIGROUND_ALLOW_HTTP": "1" if args.base_url.startswith("http://") else "0",
@@ -146,15 +143,29 @@ def run_group(args, group, key, reference=None):
         "EVIGROUND_DAG_REPAIR_LIMIT": str(args.rounds), "EVIGROUND_DECISION_MAX_TOKENS": "4000",
         "EVIGROUND_DAG_MONITOR_ENABLED": str(variant["monitor"]),
         "EVIGROUND_POLICY_ANNEALING_ENABLED": str(variant["annealing"]),
+        "EVIGROUND_POLICY_MODE": variant.get("policy_mode", "auto"),
         "EVIGROUND_INSPECT_ENABLED": str(variant["inspect"]),
         "EVIGROUND_MEASURE_ENABLED": str(variant["measure"]),
         "EVIGROUND_CATEGORY_INSPECTION_REQUIRED": str(variant["guard"]),
     })
-    command = [sys.executable, "-B", "-u", "-m", "eviground.cli.ground",
-               "--manifest", str(args.study / manifest_name), "--predictions", str(args.predictions),
-               "--scene-root", str(args.scenes), "--output", str(output),
-               "--category-top-k", str(variant["top_k"]), "--review-limit", str(args.rounds),
-               "--workers", str(args.workers), "--api-concurrency", str(args.workers)]
+    return env
+
+
+def condition_command(args, variant, manifest, output):
+    return [sys.executable, "-B", "-u", "-m", "eviground.cli.ground",
+            "--manifest", str(manifest), "--predictions", str(args.predictions),
+            "--scene-root", str(args.scenes), "--output", str(output),
+            "--category-top-k", str(variant["top_k"]), "--review-limit", str(args.rounds),
+            "--workers", str(args.workers), "--api-concurrency", str(args.workers)]
+
+
+def run_group(args, group, key, reference=None):
+    variant = CONDITIONS[group]
+    output = args.study / ("pilot" if args.pilot else "runs") / group
+    manifest_name = ("pilot.json" if args.pilot else
+                     "nr3d_val.json" if group == "E0" else "nr3d_subset_1500.json")
+    env = condition_environment(args, variant, key, args.study / "source")
+    command = condition_command(args, variant, args.study / manifest_name, output)
     print(f"{group} | {variant['name']} | {manifest_name} | {output}", flush=True)
     manifest_path = output / "manifest.json"
     if args.prepare_only or (reference and not manifest_path.is_file()):
@@ -183,7 +194,7 @@ def main():
     parser.add_argument("--workers", type=int, default=4)
     parser.add_argument("--main-run", type=Path, help="Completed full E0 directory; defaults to STUDY/runs/E0")
     parser.add_argument("--condition", choices=CONDITIONS, action="append",
-                        help="Default: E1–E5. Use E0 alone to create the full main run if needed.")
+                        help="Default: E1–E5 (E0–E5 for pilot). Select ST explicitly.")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--prepare-only", action="store_true", help="Freeze and verify inputs without model calls")
     mode.add_argument("--pilot", action="store_true", help="Run two technical cases outside the ablation subset")
@@ -192,10 +203,10 @@ def main():
         parser.error("--rounds and --workers must be positive")
     for name in ("study", "scenes", "predictions"):
         setattr(args, name, getattr(args, name).expanduser().resolve())
-    defaults = tuple(CONDITIONS) if args.pilot else tuple(CONDITIONS)[1:]
+    defaults = tuple(f"E{i}" for i in range(0 if args.pilot else 1, 6))
     groups = tuple(dict.fromkeys(args.condition or defaults))
     if not args.pilot and "E0" in groups and (groups != ("E0",) or args.main_run):
-        parser.error("Create the main run with --condition E0 alone; pass --main-run to reuse it for E1–E5")
+        parser.error("Create the main run with --condition E0 alone; pass --main-run to reuse it for E1–E5 or ST")
     args.study.mkdir(parents=True, exist_ok=True)
     with (args.study / ".batch.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)

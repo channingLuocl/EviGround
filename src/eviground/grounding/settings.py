@@ -17,6 +17,25 @@ def policy_annealing_enabled():
     return raw == "1"
 
 
+def policy_mode():
+    raw = os.getenv("EVIGROUND_POLICY_MODE", "").strip().lower()
+    if raw in ("", "auto"):
+        return "linear" if policy_annealing_enabled() else "off"
+    if raw not in ("off", "linear", "state"):
+        raise ValueError("EVIGROUND_POLICY_MODE must be off, linear or state")
+    return raw
+
+
+def state_coverage():
+    try:
+        value = float(os.getenv("EVIGROUND_STATE_COVERAGE", "0.6"))
+    except ValueError:
+        raise ValueError("EVIGROUND_STATE_COVERAGE must be between 0 and 1") from None
+    if not 0 <= value <= 1:
+        raise ValueError("EVIGROUND_STATE_COVERAGE must be between 0 and 1")
+    return value
+
+
 def dialogue_history_enabled():
     raw = os.getenv("EVIGROUND_DIALOGUE_HISTORY", "0").strip()
     if raw not in ("0", "1"):
@@ -110,13 +129,14 @@ def evidence_policy():
 
 
 def settings():
+    mode = policy_mode()
     policy = {
         "version": "eviground-0.1.0",
         "extra_api_attempts_limit": 1,
         "context_text_upper_bound": int(os.getenv("EVIGROUND_CONTEXT_LIMIT", "131072")),
         "evidence_tools": evidence_policy(),
         "dag_monitor_enabled": dag_monitor_enabled(),
-        "policy_annealing_enabled": policy_annealing_enabled(),
+        "policy_annealing_enabled": mode == "linear",
         "dialogue_history_enabled": dialogue_history_enabled(),
         "dag_wire_format": dag_wire_format(),
         "successful_tool_budget": successful_tool_budget_enabled(),
@@ -134,6 +154,8 @@ def settings():
         from eviground.grounding.annealing import SCHEDULE
 
         policy["policy_annealing_schedule"] = SCHEDULE
+    if mode == "state":
+        policy.update(policy_mode=mode, state_coverage=state_coverage())
     return policy
 
 
