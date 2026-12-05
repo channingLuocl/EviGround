@@ -3,6 +3,7 @@
 from __future__ import annotations
 import base64
 from contextlib import contextmanager
+from contextvars import ContextVar
 import fcntl
 import json
 import os
@@ -15,6 +16,26 @@ from typing import Any
 from urllib.parse import urlsplit
 import requests
 from PIL import Image
+
+_TEXT_ENDPOINT = "https://open.bigmodel.cn/api/paas/v4"
+_HUAWEI_TEXT_ENDPOINT = "https://api.modelarts-maas.com/v2"
+_TEXT_MODEL = "glm-5.3"
+_text_parser_provider = ContextVar("text_parser_provider", default=None)
+
+
+@contextmanager
+def query_parser_route():
+    """Use the optional text backend only for query parsing and its repairs."""
+    provider = None
+    if os.getenv("EVIGROUND_HUAWEI_TEXT_API_KEY", "").strip():
+        provider = "huawei"
+    elif os.getenv("EVIGROUND_ZHIPU_TEXT_API_KEY", "").strip():
+        provider = "zhipu"
+    token = _text_parser_provider.set(provider)
+    try:
+        yield
+    finally:
+        _text_parser_provider.reset(token)
 
 
 class APIError(ValueError):
@@ -108,7 +129,29 @@ def request_options(
     provider = api_provider()
     if type(max_tokens) is not int or max_tokens < 1:
         raise APIError("max_tokens must be a positive integer")
-    thinking = json_mode and thinking_enabled()
+    if _text_parser_provider.get():
+        if response_schema is not None:
+            if not json_mode or response_schema.get("strict") is not True:
+                raise APIError("Text parser schema requires strict JSON mode")
+            from jsonschema import Draft202012Validator
+
+            Draft202012Validator.check_schema(response_schema["schema"])
+        if _text_parser_provider.get() == "huawei":
+            return {
+                "max_tokens": max(max_tokens, 4096),
+                "chat_template_kwargs": {"thinking": True},
+                "reasoning_effort": "low",
+                "temperature": 0.01 if temperature is None else temperature,
+            }
+        return {
+            "max_tokens": max(max_tokens, 4096),
+            "thinking": {"type": "enabled"},
+            "reasoning_effort": "low",
+            "temperature": 0.01 if temperature is None else temperature,
+            **({"response_format": {"type": "json_object"}} if json_mode else {}),
+        }
+    terminal_selection = (response_schema or {}).get("name") == "terminal_selection"
+    thinking = json_mode and not terminal_selection and thinking_enabled()
     if thinking:
         max_tokens = max(max_tokens, thinking_token_floor())
     token_parameter = os.getenv(
@@ -197,6 +240,12 @@ def api_config_summary() -> dict[str, Any]:
     structured_outputs = api_provider() == "openai"
     if structured_outputs:
         options["response_format"] = {"type": "json_schema"}
+    text_backend = {}
+    with query_parser_route():
+        if _text_parser_provider.get():
+            base, model, _ = _settings()
+            text_backend = {"query_parser": {"model": model, "base_url": base,
+                                            "request_options": request_options(512, None, True)}}
     return {
         "provider": api_provider(),
         "prompt_profile": prompt_profile(),
@@ -214,10 +263,15 @@ def api_config_summary() -> dict[str, Any]:
         "api_concurrency": api_concurrency(),
         "http_read_timeout_s": read_timeout(),
         "api_slot_dir": str(api_slot_dir()),
+        **text_backend,
     }
 
 
 def _settings() -> tuple[str, str, str]:
+    if _text_parser_provider.get() == "huawei":
+        return _HUAWEI_TEXT_ENDPOINT, _TEXT_MODEL, os.environ["EVIGROUND_HUAWEI_TEXT_API_KEY"].strip()
+    if _text_parser_provider.get() == "zhipu":
+        return _TEXT_ENDPOINT, _TEXT_MODEL, os.environ["EVIGROUND_ZHIPU_TEXT_API_KEY"].strip()
     base = os.getenv("EVIGROUND_BASE_URL", "").strip().rstrip("/")
     model = os.getenv("EVIGROUND_MODEL", "").strip()
     key = os.getenv("EVIGROUND_API_KEY", "").strip()
@@ -342,7 +396,8 @@ def _redact(value: Any, *, limit: int | None = 4000) -> Any:
             "\\1[REDACTED]",
             text,
         )
-        for variable in ("EVIGROUND_API_KEY", "TYPESAFE_API_KEY"):
+        for variable in ("EVIGROUND_API_KEY", "EVIGROUND_ZHIPU_TEXT_API_KEY",
+                         "EVIGROUND_HUAWEI_TEXT_API_KEY", "TYPESAFE_API_KEY"):
             secret = os.getenv(variable, "").strip()
             if secret:
                 text = text.replace(secret, "[REDACTED]")
@@ -852,6 +907,7 @@ def chat(
                 "temperature": temperature,
                 "json_mode": json_mode,
                 "model": _settings()[1],
+                **({"base_url": _HUAWEI_TEXT_ENDPOINT} if _text_parser_provider.get() == "huawei" else {}),
                 "request_options": request_options(
                     max_tokens, temperature, json_mode, response_schema
                 ),
@@ -886,8 +942,9 @@ def chat(
         persist_api_recovery(budget)
     attempts = []
     started = time.perf_counter()
-    counted_action = (response_schema is not None and response_schema.get("name") == "react_action"
-                      and paper_ablation_enabled())
+    schema_name = (response_schema or {}).get("name")
+    single_attempt = schema_name == "terminal_selection" or (
+        schema_name == "react_action" and paper_ablation_enabled())
     while True:
         try:
             data = _chat_schema_retry(
@@ -897,7 +954,7 @@ def chat(
                 timeout=timeout,
                 json_mode=json_mode,
                 response_schema=response_schema,
-                allow_schema_retry=not counted_action,
+                allow_schema_retry=not single_attempt,
             )
             attempts.extend(data["_request"]["api_attempts"])
             data["_request"].update(
@@ -912,7 +969,7 @@ def chat(
         except APIError as exc:
             diagnostic = exc.diagnostic
             attempts.extend(diagnostic.pop("api_attempts"))
-            if not counted_action and not budget["used"] and retryable(diagnostic):
+            if not single_attempt and not budget["used"] and retryable(diagnostic):
                 budget["used"] = True
                 budget["attempts"].append(
                     {

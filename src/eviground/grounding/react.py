@@ -23,6 +23,7 @@ from eviground.grounding.settings import (
     policy_mode, successful_tool_budget_enabled, decision_max_tokens,
     dialogue_history_enabled, dag_wire_format, action_no_repeat_enabled,
     paper_ablation_enabled, max_decision_rounds, stagnation_rounds,
+    state_verify_stagnation_rounds,
 )
 from eviground.grounding.annealing import policy_state
 from eviground.grounding.paper_decision import (
@@ -787,6 +788,9 @@ def ground(query, parsed, objects, candidates, xyz, rgb, ids, out, calls, trace,
 
         trace.update(state_policy_history=[], blocked_requests=[],
                      mode_counts=dict.fromkeys(policy_rules.MODES, 0))
+        verify_limit = state_verify_stagnation_rounds()
+        previous_verification = None
+        verification_stagnant = 0
     repair_limit = dag_repair_limit() if successful_budget else 0
     decision_limit = shared_limit or (limit if successful_budget else tool_limit) + repair_limit + 1
     trace["policy_annealing_enabled"] = annealing
@@ -887,6 +891,22 @@ def ground(query, parsed, objects, candidates, xyz, rgb, ids, out, calls, trace,
             feats = policy_rules.features(feature_state, monitor, step, decision_limit,
                                           0 if finish_only else remaining_tools, stagnant if paper else 0)
             mode_name, trigger = policy_rules.choose(feats)
+            if verify_limit is not None:
+                if mode_name != "VERIFY" or finish_only:
+                    previous_verification, verification_stagnant = None, 0
+                else:
+                    current = policy_rules.verification_progress(state, condition_checks)
+                    if previous_verification is not None:
+                        checks, targets = current
+                        old_checks, old_targets = previous_verification
+                        advanced = bool(checks - old_checks) or targets < old_targets
+                        verification_stagnant = 0 if advanced else verification_stagnant + 1
+                    previous_verification = current
+                    if verification_stagnant >= verify_limit:
+                        mode_name, trigger = "FINALIZE", "verification_stagnation"
+                        forced_stall = True
+                        remaining_tools = state["remaining_tool_calls"] = feats["remaining_tools"] = 0
+                feats["verification_stagnant"] = verification_stagnant
             trace["state_policy_history"].append({"step": step, "mode": mode_name, "trigger": trigger, **feats})
             trace["mode_counts"][mode_name] += 1
             state["state_policy"] = {"mode": mode_name, "trigger": trigger}

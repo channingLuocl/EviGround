@@ -1,7 +1,10 @@
 """Terminal-only legal-pool proposals; never update the Monitor or acquire evidence."""
 
+import json
 import math
 
+from eviground.api.client import APIError, chat, image_part, parse_json_object
+from eviground.api.response_schemas import obj, schema_kwargs
 from eviground.categories.retrieval import distance_pair_metrics, retrieval_category
 from eviground.grounding.bindings import matching_hypotheses
 from eviground.query.validation import size_conditions
@@ -152,6 +155,67 @@ def terminal_outcome(prediction, objects, candidates, parsed):
             candidate_ids=sorted(pool), excluded_target_ids=sorted(excluded), ranking=ranking,
             category_mapping_checked=True, category_filter_relaxed=False,
             **monitor_recovery(trace)))
+
+
+def select_terminal_candidate(prediction, outcome, candidates, calls):
+    """Compare the remaining candidates in existing views with a short ID-only reply."""
+    if prediction.get("predicted_id") is not None or outcome["fallback_id"] is None:
+        return outcome
+    fallback = {**outcome["fallback"], "selection_method": "rule_ranking"}
+    result = {**outcome, "fallback": fallback}
+    allowed = fallback["candidate_ids"]
+    images = list(dict.fromkeys(prediction.get("images", [])))
+    if len(allowed) < 2 or not images:
+        return result
+    images = images[:2] + images[2:][-2:]
+    trace = prediction.get("active_trace", {})
+    initial = trace.get("react_initial_input") or {}
+    references = {item["id"] for binding in initial.get("reference_category_bindings", ())
+                  for item in binding["candidates"][:6]}
+    objects = [{k: v for k, v in row.items() if k in (
+        "id", "category", "category_hypotheses", "center_x_m", "center_y_m", "center_z_m",
+        "extent_x_m", "extent_y_m", "height_m", "bottom_z_m", "top_z_m")}
+        for row in initial.get("objects", ()) if row["id"] in allowed or row["id"] in references]
+    nodes = (trace.get("dag_monitor_final_plan") or {}).get("nodes", [])
+    completed_checks = [{"description": n["goal"], "objects": n["bound_object_ids"],
+                         "conclusion": n["conclusion"][:300]} for n in nodes
+                        if n["status"] == "completed" and n.get("conclusion")][-6:]
+    evidence = {"description": prediction["query"], "allowed_target_ids": allowed,
+                "objects": objects, "completed_checks": completed_checks}
+    messages = [
+        {"role": "system", "content":
+            "Select the best supported allowed target for the original description. Compare the labeled "
+            "views, object positions and completed checks. Category labels are hypotheses. "
+            "Return only the JSON object with one predicted_id. No explanation or new tool requests."},
+    ]
+    schema = obj({"predicted_id": {"type": "integer", "enum": allowed}})
+    call = {"stage": "terminal_selection", "allowed_target_ids": allowed, "images": images}
+    calls.append(call)
+    fallback["rule_selected_id"] = outcome["fallback_id"]
+    try:
+        content = [{"type": "text", "text": json.dumps(evidence, ensure_ascii=False)},
+                   *(image_part(path) for path in images)]
+        data = chat([*messages, {"role": "user", "content": content}],
+                    max_tokens=96, temperature=0, json_mode=True, **schema_kwargs("terminal_selection", schema))
+        call.update(response=data["_content"], usage=data.get("usage"), **data.get("_request", {}))
+        if data.get("_finish_reason") != "stop":
+            raise ValueError("Terminal selection response is incomplete")
+        selected = parse_json_object(data["_content"]).get("predicted_id")
+        if type(selected) is not int or selected not in allowed:
+            raise ValueError("Terminal selection returned an ID outside the legal pool")
+    except (APIError, OSError, ValueError) as exc:
+        call["error"] = str(exc)
+        if isinstance(exc, APIError):
+            call.update(api_diagnostic=exc.diagnostic, usage=exc.diagnostic.get("usage"))
+        return result
+
+    box = next(o["bbox_3d"] for o in candidates if o["bbox_id"] == selected)
+    ranking = next(item for item in fallback["ranking"] if item["id"] == selected)
+    fallback.update(selection_method="visual_model", prior_only=False, evidence_ids=ranking["evidence_ids"])
+    return {**result, "fallback_id": selected, "final_predicted_id": selected,
+            "fallback_bbox_3d": box, "final_bbox_3d": box,
+            "evidence_sufficiency": [0, len(ranking["registered_condition_ids"]),
+                                     -len(fallback["unresolved"]), len(ranking["evidence_ids"])]}
 
 
 def failure_outcome(stage, trace=None):

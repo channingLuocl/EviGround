@@ -61,12 +61,14 @@ def sample_cost(run):
         # attempts across process restarts. A started-only call has unknown usage.
         attempts = run['http_attempt_records']
     result = dict(actual_http_attempts=len(attempts),
-        parse_calls=sum(c.get('stage') != 'react_decision' for c in calls),
+        parse_calls=sum(c.get('stage') not in ('react_decision', 'terminal_selection') for c in calls),
         decision_calls=sum(c.get('stage') == 'react_decision' for c in calls),
         online_latency_s=run.get('online_latency_s'),
         stage_timings_s=run.get('stage_timings_s', {}))
     result['parse_http_attempts'] = sum(r.get('stage') == 'parse_query' for r in attempts)
     result['decision_http_attempts'] = sum(r.get('stage') == 'react_decision' for r in attempts)
+    result['terminal_selection_calls'] = sum(c.get('stage') == 'terminal_selection' for c in calls)
+    result['terminal_selection_http_attempts'] = sum(r.get('stage') == 'terminal_selection' for r in attempts)
     for name, stage in (('actual_parse_calls', 'parse_query'), ('actual_decision_calls', 'react_decision')):
         result[name] = sum(c.get('stage') == stage and not c.get('cache_hit') for c in calls)
     for field in ('prompt_tokens', 'completion_tokens', 'total_tokens'):
@@ -145,6 +147,7 @@ def summarize_costs(rows, selected_total):
         pending=selected_total - len(rows), statistics_denominator='attempted samples with observed field')
     result['judgment_revision'] = summarize_revisions(rows)
     for field in ('actual_http_attempts', 'parse_http_attempts', 'decision_http_attempts',
+                  'terminal_selection_calls', 'terminal_selection_http_attempts',
                   'parse_calls', 'decision_calls', 'actual_parse_calls', 'actual_decision_calls',
                   'final_submissions', 'logical_final_submissions',
                   'repair_calls', 'logical_repair_calls', 'failed_checks',

@@ -3,6 +3,8 @@
 from eviground.paths import PACKAGE_ROOT, source_files
 import argparse
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from contextlib import ExitStack
+from functools import partial
 import json
 import os
 from pathlib import Path
@@ -142,6 +144,8 @@ def main():
     parser.add_argument("--api-concurrency", type=int, default=8)
     parser.add_argument("--review-limit", type=int, default=3)
     parser.add_argument("--prepare-only", action="store_true")
+    parser.add_argument("--scanrefer-replay-archive", type=Path,
+                        help="Replay IoU@0.25 misses and replace this ScanRefer archive after validation")
     parser.add_argument("--category-cache", type=Path,
                         help="Shared immutable prepared category tables for both model runs")
     parser.add_argument("--expected-category-source",
@@ -150,7 +154,6 @@ def main():
     parser.add_argument("--scene-dir", type=Path, help=argparse.SUPPRESS)
     parser.add_argument("--query", help=argparse.SUPPRESS)
     args = parser.parse_args()
-    from eviground.grounding.settings import settings as policy_settings
 
     if (
         min(args.workers, args.api_concurrency, args.review_limit, args.limit or 1) < 1
@@ -168,13 +171,38 @@ def main():
             review_limit=args.review_limit,
         )
         return
+    if args.scanrefer_replay_archive and args.limit is not None:
+        parser.error("Archive replay requires the complete miss cohort and does not accept --limit")
+    with ExitStack() as stack:
+        run_batch(args, stack)
+
+
+def run_batch(args, stack):
+    from eviground.grounding.settings import settings as policy_settings
+
     selection = json.loads(args.manifest.read_text())
-    rows = selection["rows"][: args.limit] if args.limit else selection["rows"]
-    if not rows or len({r["csv_row"] for r in rows}) != len(rows):
-        raise ValueError("Need nonempty unique query selection")
     output = args.output.resolve()
     ensure_run_writable(output)
     output.mkdir(parents=True, exist_ok=True)
+    replay = None
+    rows = selection["rows"][: args.limit] if args.limit else selection["rows"]
+    if args.scanrefer_replay_archive:
+        import fcntl
+        from eviground.evaluation.scanrefer_replay import ScanReferReplay
+
+        archive = args.scanrefer_replay_archive.absolute()
+        if archive.is_symlink() or not archive.is_file() or archive.resolve().is_relative_to(output):
+            raise ValueError("ScanRefer replay requires a regular archive outside the run directory")
+        for path in (output / ".replay.lock", archive.with_name(f".{archive.name}.replay.lock")):
+            lock = stack.enter_context(path.open("a"))
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        replay = ScanReferReplay(archive, output, selection, args.scene_root)
+        if replay.done or not replay.rows:
+            print(f"ScanRefer 归档无需补测 | {archive}", flush=True)
+            return
+        rows = replay.rows
+    if not rows or len({r["csv_row"] for r in rows}) != len(rows):
+        raise ValueError("Need nonempty unique query selection")
     category_cache = args.category_cache or output / "category_inputs"
     os.environ["EVIGROUND_CATEGORY_ROOT"] = str(category_cache)
     os.environ["EVIGROUND_API_CONCURRENCY"] = str(args.api_concurrency)
@@ -231,18 +259,32 @@ def main():
             if not p.name.startswith(("test_", "._"))
         },
     }
+    if replay:
+        settings["replay_archive"] = {
+            "path": str(replay.archive), "sha256": replay.original_sha256,
+        }
     save_manifest(output / "manifest.json", settings)
     from eviground.evaluation.batch_progress import BatchProgress
     from eviground.evaluation.reporting import report
 
-    results, pending = ([], [])
+    run = partial(run_case, scene_root=args.scene_root, top_k=args.category_top_k,
+                  review_limit=args.review_limit)
+    results, pending, retry_dirs = [], [], {}
     for row in rows:
-        if (output / f"q{row['csv_row']:05d}" / "evaluation.json").exists():
-            results.append(
-                run_case(
-                    row, args.scene_root, output, args.category_top_k, args.review_limit
-                )
-            )
+        row_id = row["csv_row"]
+        saved = Path(f"q{row_id:05d}") / "evaluation.json"
+        if (output / saved).exists():
+            result = run(row, output=output)
+            if replay and result.get("error"):
+                attempt = 1
+                while result.get("error"):
+                    retry = output / "retry" / str(attempt)
+                    if not (retry / saved).is_file():
+                        retry_dirs[row_id] = retry
+                        break
+                    result = run(row, output=retry)
+                    attempt += 1
+            results.append(result)
         else:
             pending.append(row)
     report(output, results, len(rows), selection=rows)
@@ -253,23 +295,20 @@ def main():
             flush=True,
         )
         return
-    progress = BatchProgress(len(rows), initial_results=results,
-                             metric_label="IoU@0.25" if selection.get("dataset") == "scanrefer" else "True")
+    if replay:
+        progress = replay
+        for result in results:
+            progress.update(result)
+        if not results:
+            progress.progress()
+    else:
+        progress = BatchProgress(len(rows), initial_results=results,
+                                 metric_label="IoU@0.25" if selection.get("dataset") == "scanrefer" else "True")
     last_report = time.monotonic()
     from eviground.evaluation.runtime import observe_batch
 
     with observe_batch(output, lambda: len(results)), ThreadPoolExecutor(max_workers=args.workers) as pool:
-        jobs = [
-            pool.submit(
-                run_case,
-                row,
-                args.scene_root,
-                output,
-                args.category_top_k,
-                args.review_limit,
-            )
-            for row in pending
-        ]
+        jobs = [pool.submit(run, row, output=output) for row in pending]
         for future in as_completed(jobs):
             result = future.result()
             results.append(result)
@@ -277,6 +316,18 @@ def main():
                 report(output, results, len(rows), selection=rows)
                 last_report = time.monotonic()
             progress.update(result)
+        if replay and replay.failures:
+            print(f"自动补跑 {len(replay.failures)} 条技术失败样本", flush=True)
+            retries = {}
+            for i, result in enumerate(results):
+                row_id = result["csv_row"]
+                if row_id in replay.failures:
+                    retry = retry_dirs.get(row_id, output / "retry" / "1")
+                    retries[pool.submit(run, replay.selected[row_id], output=retry)] = i
+            for future in as_completed(retries):
+                result = future.result()
+                results[retries[future]] = result
+                progress.update(result)
     summary = report(output, results, len(rows), selection=rows)
     summary["evaluation_policy"] = settings["evaluation_policy"]
     summary["category_candidate_recall"] = sum(
@@ -310,6 +361,8 @@ def main():
     }
     final = json.loads((output / "results.json").read_text())
     write_json(output / "results.json", {**final, "summary": summary})
+    if replay:
+        replay.publish()
 
 
 if __name__ == "__main__":

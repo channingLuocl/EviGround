@@ -1,8 +1,12 @@
 """Terminal fallback never modifies a strict prediction, DAG, evidence or candidates."""
 
 from copy import deepcopy
+import json
 import unittest
+from unittest.mock import patch
 
+from eviground.api.client import APIError
+from eviground.grounding import fallback
 from eviground.grounding.fallback import failure_outcome, terminal_outcome
 
 
@@ -121,6 +125,77 @@ class FallbackTests(unittest.TestCase):
         self.assertEqual(outcome['abstention_reason'], 'protocol_incomplete')
         self.assertEqual(outcome['fallback']['unresolved'], ['final'])
         self.assertFalse(outcome['autonomous_closed_loop'])
+
+    def test_visual_selection_is_constrained_and_updates_the_final_result(self):
+        excluded = dict(self.objects[0], bbox_id=42)
+        candidates = [*self.objects, excluded]
+        plan = self.plan(excluded=(42,))
+        plan['nodes'][0]['goal'] = 'Check the distance to the window'
+        prediction = dict(predicted_id=None, query='the chair by the window', images=['scene.png'],
+            active_trace=dict(dag_monitor_final_plan=plan, react_initial_input=dict(objects=[
+                {'id': obj['bbox_id'], 'bbox_3d': obj['bbox_3d']} for obj in candidates])))
+        original_prediction = deepcopy(prediction)
+        outcome = self.result(prediction, candidates)
+        self.assertEqual(outcome['fallback_id'], 17)
+        calls = []
+        with patch.object(fallback, 'chat') as chat, patch.object(fallback, 'image_part') as image_part:
+            chat.return_value = {'_content': '{"predicted_id":23}', '_finish_reason': 'stop',
+                                 '_request': {'response_model': 'visual-model'}}
+            image_part.return_value = {'type': 'image_url', 'image_url': {'url': 'test-image'}}
+            selected = fallback.select_terminal_candidate(prediction, outcome, candidates, calls)
+
+        chat.assert_called_once()
+        schema = chat.call_args.kwargs['response_schema']
+        self.assertEqual(schema['name'], 'terminal_selection')
+        self.assertEqual(schema['schema']['properties']['predicted_id'], {'type': 'integer', 'enum': [17, 23]})
+        self.assertEqual(chat.call_args.kwargs['max_tokens'], 96)
+        content = chat.call_args.args[0][-1]['content']
+        evidence = json.loads(content[0]['text'])
+        self.assertEqual(evidence['description'], prediction['query'])
+        self.assertEqual([obj['id'] for obj in evidence['objects']], [17, 23])
+        self.assertEqual(content[1]['type'], 'image_url')
+        self.assertEqual(prediction, original_prediction)
+        self.assertEqual(selected['fallback_id'], 23)
+        self.assertEqual(selected['final_predicted_id'], 23)
+        self.assertEqual(selected['fallback_bbox_3d'], self.objects[1]['bbox_3d'])
+        self.assertEqual(selected['final_bbox_3d'], self.objects[1]['bbox_3d'])
+        self.assertFalse(selected['fallback']['monitor_verified'])
+        self.assertEqual(selected['fallback']['selection_method'], 'visual_model')
+        self.assertEqual(selected['fallback']['rule_selected_id'], 17)
+        self.assertEqual([call['stage'] for call in calls], ['terminal_selection'])
+
+    def test_failed_visual_selection_keeps_the_rule_ranking(self):
+        prediction = dict(predicted_id=None, query='the chair by the window', images=['scene.png'])
+        replies = [APIError('service error'), {'_content': '{"predicted_id":42}', '_finish_reason': 'stop'},
+                   {'_content': '{"predicted_id":true}', '_finish_reason': 'stop'},
+                   {'_content': '{"predicted_id":23}', '_finish_reason': 'length'}]
+        for reply in replies:
+            with self.subTest(reply=reply), patch.object(fallback, 'chat', side_effect=[reply]) as chat, \
+                    patch.object(fallback, 'image_part') as image_part:
+                image_part.return_value = {'type': 'image_url', 'image_url': {'url': 'test-image'}}
+                calls = []
+                outcome = self.result(prediction)
+                selected = fallback.select_terminal_candidate(prediction, outcome, self.objects, calls)
+                chat.assert_called_once()
+                self.assertEqual(selected['fallback_id'], 17)
+                self.assertEqual(selected['final_predicted_id'], 17)
+                self.assertEqual(selected['fallback']['selection_method'], 'rule_ranking')
+                self.assertEqual([call['stage'] for call in calls], ['terminal_selection'])
+                self.assertIn('error', calls[0])
+
+    def test_visual_selection_skips_accepted_answers_and_small_pools(self):
+        cases = ((23, self.objects, ['scene.png']), (None, [], ['scene.png']),
+                 (None, self.objects[:1], ['scene.png']), (None, self.objects, []))
+        for predicted_id, pool, images in cases:
+            with self.subTest(predicted_id=predicted_id, pool_size=len(pool), images=images), \
+                    patch.object(fallback, 'chat') as chat:
+                prediction = dict(predicted_id=predicted_id, query='the chair', images=images)
+                outcome = self.result(prediction, pool)
+                calls = []
+                selected = fallback.select_terminal_candidate(prediction, outcome, pool, calls)
+                self.assertEqual(selected['final_predicted_id'], outcome['final_predicted_id'])
+                self.assertEqual(calls, [])
+                chat.assert_not_called()
 
 
 if __name__ == '__main__':

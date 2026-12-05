@@ -54,6 +54,18 @@ def choose(f):
     return "VERIFY", "default_verification"
 
 
+def verification_progress(state, condition_checks):
+    """Use accepted checks and exclusions, ignoring new views and plan rewrites."""
+    if "active_target_ids" in state:
+        nodes = (state.get("task_dag") or {}).get("nodes", ())
+        checks = {(node["kind"], tuple(sorted(node["condition_ids"]))) for node in nodes
+                  if node["status"] == "completed"}
+        return checks, set(state["active_target_ids"])
+    ruled_out = {row["target_id"] for row in condition_checks.values()
+                 if row["verdict"] == "rules_out"}
+    return set(condition_checks), set(state["allowed_target_ids"]) - ruled_out
+
+
 def guidance(mode):
     return f"\nState policy mode is {mode}. {_GUIDANCE[mode]}"
 

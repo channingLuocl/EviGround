@@ -36,6 +36,26 @@ def state_coverage():
     return value
 
 
+def state_verify_stagnation_rounds():
+    raw = os.getenv("EVIGROUND_STATE_VERIFY_STAGNATION_ROUNDS", "").strip()
+    if not raw:
+        return None
+    try:
+        value = int(raw)
+    except ValueError:
+        value = 0
+    if value < 1:
+        raise ValueError("EVIGROUND_STATE_VERIFY_STAGNATION_ROUNDS must be a positive integer")
+    return value
+
+
+def terminal_visual_selection_enabled():
+    raw = os.getenv("EVIGROUND_TERMINAL_VISUAL_SELECTION", "0").strip()
+    if raw not in ("0", "1"):
+        raise ValueError("EVIGROUND_TERMINAL_VISUAL_SELECTION must be 0 or 1")
+    return raw == "1"
+
+
 def dialogue_history_enabled():
     raw = os.getenv("EVIGROUND_DIALOGUE_HISTORY", "0").strip()
     if raw not in ("0", "1"):
@@ -156,6 +176,11 @@ def settings():
         policy["policy_annealing_schedule"] = SCHEDULE
     if mode == "state":
         policy.update(policy_mode=mode, state_coverage=state_coverage())
+        verify_limit = state_verify_stagnation_rounds()
+        if verify_limit is not None:
+            policy["state_verify_stagnation_rounds"] = verify_limit
+    if terminal_visual_selection_enabled():
+        policy["terminal_visual_selection"] = True
     return policy
 
 

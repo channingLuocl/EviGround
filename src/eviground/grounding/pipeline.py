@@ -6,7 +6,7 @@ from pathlib import Path
 from time import perf_counter
 import uuid
 import numpy as np
-from eviground.api.client import _redact, api_config_summary, api_provider
+from eviground.api.client import _redact, api_config_summary, api_provider, query_parser_route
 from eviground.categories.hypotheses import (
     category_names,
     load_category_objects,
@@ -169,11 +169,12 @@ def run_query(scene_dir, query, out, top_k=5, review_limit=3):
                                        for hypothesis in obj["top5"]})
         else:
             scene_categories = [name for o in objects for name in category_names(o)]
-        parsed = parse_query(
-            query,
-            calls=calls,
-            scene_categories=scene_categories,
-        )
+        with query_parser_route():
+            parsed = parse_query(
+                query,
+                calls=calls,
+                scene_categories=scene_categories,
+            )
         begin_stage("retrieve_objects")
         candidates = match_retrieval_categories(parsed["Target"], objects)
         if generic_target_pool(parsed["Target"]):
@@ -251,6 +252,15 @@ def run_query(scene_dir, query, out, top_k=5, review_limit=3):
                 ("references", "Anchor", references),
             )
         }
+        record["parsed_query"] = parsed
+        from eviground.grounding.fallback import select_terminal_candidate, terminal_outcome
+
+        outcome = terminal_outcome(prediction, objects, candidates, parsed)
+        if config["policy"].get("terminal_visual_selection"):
+            begin_stage("terminal_selection")
+            budget["call_stage"] = "terminal_selection"
+            outcome = select_terminal_candidate(prediction, outcome, candidates, calls)
+        record["terminal_outcome"] = outcome
         prediction.update(
             category_top_k=top_k,
             gt_categories_supplied_to_model=False,
@@ -261,11 +271,7 @@ def run_query(scene_dir, query, out, top_k=5, review_limit=3):
             call_usage=[c.get("usage") for c in calls],
             recovery_attempts=budget["attempts"],
         )
-        record["parsed_query"] = parsed
-        from eviground.grounding.fallback import terminal_outcome
-
-        record['terminal_outcome'] = terminal_outcome(prediction, objects, candidates, parsed)
-        prediction.update(record['terminal_outcome'])
+        prediction.update(outcome)
         begin_stage("save_results")
         write_json(out / "prediction.json", prediction)
         for name in ("pending_inference.json", "api_recovery.json"):
