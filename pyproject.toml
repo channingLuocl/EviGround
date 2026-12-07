@@ -1,0 +1,25 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "eviground"
+version = "0.1.0"
+description = "EviGround: ReAct-Based Visual-Geometric Reasoning for 3D Visual Grounding"
+requires-python = ">=3.10"
+dependencies = [
+  "numpy", "Pillow", "requests", "jsonschema>=4.18,<5",
+  "json-repair", "spacy==3.8.16",
+]
+
+[project.optional-dependencies]
+scanrefer = ["plyfile"]
+
+[project.scripts]
+eviground = "eviground.cli.entrypoint:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests/unit"]

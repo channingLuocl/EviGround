@@ -1,0 +1,30 @@
+# Credentials and local environments
+.env
+.env.*
+/model_config.json
+/model_config.*.local.json
+.venv/
+__pycache__/
+*.py[cod]
+.DS_Store
+# Generated outputs and downloaded assets
+local_outputs/
+archives/
+*.pth
+*.pt
+*.pkl
+
+# Package builds and new experiment runs
+build/
+dist/
+*.egg-info/
+.pytest_cache/
+.coverage
+outputs/
+._*
+
+# Local experiment snapshots, paper builds, and temporary research assets
+/experiments/
+/output/
+/tmp/
+/docs/figures/

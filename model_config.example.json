@@ -1,0 +1,9 @@
+{
+  "base_url": "https://api.siliconflow.cn/v1",
+  "model": "Qwen/Qwen3-VL-32B-Instruct",
+  "api_key": "",
+  "token_parameter": "max_tokens",
+  "response_format": "text",
+  "temperature": 0,
+  "read_timeout": 300
+}
